@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "opencode-history-fts",
+  "version": "1.0.0",
+  "description": "Instant SQLite FTS5 trigram full-text search across OpenCode conversation history — Server tools, TUI dialog, Desktop GUI settings & panel, and CLI.",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "history",
+    "search",
+    "fts5",
+    "trigram",
+    "sqlite",
+    "tui",
+    "gui"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "opencode": ">=2.0.0"
+  },
+  "main": "./src/server/index.ts",
+  "bin": {
+    "opencode-history-fts": "./bin/cli.ts"
+  },
+  "exports": {
+    ".": "./src/server/index.ts",
+    "./tui": "./src/tui/index.ts",
+    "./rpc": "./src/rpc/contract.ts",
+    "./gui-experimental": "./gui/plugin.toml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "src",
+    "gui/plugin.toml",
+    "gui/init.js",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": false
+    }
+  },
+  "devDependencies": {
+    "@opencode/plugin": "^2.6.6",
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui",
+    "test": "bun test",
+    "check": "bun run typecheck && bun test",
+    "cli": "bun run ./bin/cli.ts",
+    "sync-version": "bun -e \"import fs from 'node:fs'; const pkg = JSON.parse(fs.readFileSync('package.json','utf8')); const p = 'gui/plugin.toml'; fs.writeFileSync(p, fs.readFileSync(p,'utf8').replace(/^version = \\\".*\\\"/m, 'version = \\\"' + pkg.version + '\\\"'));\""
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

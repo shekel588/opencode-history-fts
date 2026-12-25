@@ -1,0 +1,8 @@
+id = "history-fts"
+name = "History Search (FTS5)"
+version = "1.0.0"
+contract = "1.20"
+description = "Instant trigram full-text search across all OpenCode conversations, with live indexing and TUI/GUI settings"
+license = "MIT"
+entry = "init.js"
+capabilities = ["server-rpc"]
