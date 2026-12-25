@@ -1,7 +1,9 @@
 node_modules/
+.opencode/
 *.db
 *.db-shm
 *.db-wal
+*.lock
 dist/
 .DS_Store
 Thumbs.db
