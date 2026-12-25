@@ -72,21 +72,24 @@ export function buildToolText(
 ): string {
   const chunks: string[] = [];
   if (toolName) chunks.push(`[tool:${toolName}]`);
+  // Keep full tool inputs/commands/paths while capping giant stdout/JSON dumps at 2 KB (unless user raised maxPartChars >= 32 KB).
+  const inputCap = Math.min(maxChars, 4096);
+  const outputCap = maxChars >= 32768 ? maxChars : Math.min(maxChars, 2048);
   if (state) {
     if (typeof state.title === "string" && state.title) chunks.push(state.title);
     if (state.input !== undefined) {
       const inp = typeof state.input === "string" ? state.input : unwrapContentValue(state.input);
-      if (inp && inp !== "{}") chunks.push(inp);
+      if (inp && inp !== "{}") chunks.push(truncatePart(inp, inputCap));
     }
     // V2.6 stores tool results in `state.content`; older V2 used `state.output`.
     const out = unwrapContentValue(state.content ?? state.output);
-    if (out) chunks.push(out);
+    if (out) chunks.push(truncatePart(out, outputCap));
     if (state.error) {
       const err =
         typeof state.error === "object" && typeof (state.error as { message?: unknown }).message === "string"
           ? (state.error as { message: string }).message
           : unwrapContentValue(state.error);
-      if (err) chunks.push(`error: ${err}`);
+      if (err) chunks.push(`error: ${truncatePart(err, 1024)}`);
     }
   }
   return truncatePart(chunks.join("\n"), maxChars);
@@ -184,7 +187,15 @@ export function extractFromSessionMessage(
   session: SessionMeta,
   settings: HistoryFtsSettings,
 ): ExtractedDoc[] {
-  if (row.type !== "user" && row.type !== "assistant" && row.type !== "shell") return [];
+  if (
+    row.type !== "user" &&
+    row.type !== "assistant" &&
+    row.type !== "shell" &&
+    row.type !== "synthetic"
+  ) {
+    return [];
+  }
+  if ((row.type === "shell" || row.type === "synthetic") && !settings.includeTools) return [];
 
   let parsed: Record<string, unknown>;
   try {
@@ -195,7 +206,7 @@ export function extractFromSessionMessage(
 
   const ts = row.time_created || session.timeUpdated;
 
-  if (row.type === "user" || row.type === "shell") {
+  if (row.type === "user" || row.type === "shell" || row.type === "synthetic") {
     const text =
       typeof parsed.text === "string"
         ? parsed.text
@@ -203,6 +214,7 @@ export function extractFromSessionMessage(
           ? parsed.command
           : "";
     if (!text.trim()) return [];
+    const cap = row.type === "synthetic" ? Math.min(settings.maxPartChars, 2048) : settings.maxPartChars;
     return [
       {
         docKey: `msg:${row.id}:${row.type}`,
@@ -211,11 +223,11 @@ export function extractFromSessionMessage(
         directory: session.directory,
         sessionTitle: session.title,
         messageId: row.id,
-        role: "user",
-        partType: row.type === "shell" ? "tool" : "text",
-        toolName: row.type === "shell" ? "shell" : "",
+        role: row.type === "synthetic" ? "assistant" : "user",
+        partType: row.type === "user" ? "text" : "tool",
+        toolName: row.type === "user" ? "" : row.type,
         ts,
-        content: truncatePart(text, settings.maxPartChars),
+        content: truncatePart(text, cap),
       },
     ];
   }

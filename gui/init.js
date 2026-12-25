@@ -243,10 +243,11 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire();
   });
 
-  const rpcOpts = () =>
-    state.project
-      ? { server: state.project.server, directory: state.project.directory, timeout: 60 }
-      : { timeout: 60 };
+  const rpcOpts = () => ({
+    server: state.project?.server || "local",
+    ...(state.project?.directory ? { directory: state.project.directory } : {}),
+    timeout: 60,
+  });
 
   /** @param {string} method @param {Record<string, unknown>} input */
   async function rpc(method, input) {
@@ -263,7 +264,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function loadStats() {
-    if (state.statsLoading) return;
+    if (state.statsLoading || !Server.IsLive()) return;
     state.statsLoading = true;
     state.statsError = null;
     changed.Fire();
@@ -281,8 +282,16 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  // Preload settings/stats quietly on window startup so sidebar slot & shortcut flags are ready.
-  void loadStats();
+  if (Server.IsLive()) {
+    void loadStats();
+  }
+  Server.Connected.Connect((connected) => {
+    if (connected) {
+      state.statsError = null;
+      void loadStats();
+    }
+    changed.Fire();
+  });
 
   /** @param {Record<string, unknown>} patch */
   async function applySetting(patch) {
@@ -378,7 +387,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let debounceTimer = null;
   queryEditor.Changed.Connect((text) => {
     if (debounceTimer) clearTimeout(debounceTimer);
-    const trimmed = String(text || "").trim();
+    const trimmed = String(text ?? queryEditor.Text() ?? "").trim();
     if (!trimmed) {
       state.result = null;
       state.searchError = null;
@@ -528,6 +537,8 @@ module.exports = plugin.defineWindow((ctx) => {
             isSel ? CARD_SELECTED : CARD_STYLE,
             {
               key: `${prefix}-hit-${i}-${h.sessionId}`,
+              role: "button",
+              label: h.sessionTitle || h.sessionId,
               help: t("openSessionHint"),
               cursor: "pointer",
               onPress: () => openHit(h),
@@ -636,7 +647,7 @@ module.exports = plugin.defineWindow((ctx) => {
   // --- Settings Page ---------------------------------------------------------------------------
 
   function renderSettingsPage() {
-    if (!state.stats && !state.statsLoading && !state.statsError) {
+    if (!state.stats && !state.statsLoading && Server.IsLive()) {
       void loadStats();
     }
     if (!state.stats) {

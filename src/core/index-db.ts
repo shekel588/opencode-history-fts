@@ -407,7 +407,7 @@ export class HistoryFtsStore {
       const msgQuery = src.prepare(
         `SELECT rowid, id, session_id, type, time_created, data
          FROM session_message
-         WHERE rowid > ? AND type IN ('user', 'assistant', 'shell')
+         WHERE rowid > ? AND type IN ('user', 'assistant', 'shell', 'synthetic')
          ORDER BY rowid ASC
          LIMIT ?`,
       );
@@ -580,7 +580,7 @@ export class HistoryFtsStore {
     const msgQuery = src.prepare(
       `SELECT rowid, id, session_id, type, time_created, data
        FROM session_message
-       WHERE rowid > ? AND type IN ('user', 'assistant', 'shell')
+       WHERE rowid > ? AND type IN ('user', 'assistant', 'shell', 'synthetic')
        ORDER BY rowid ASC
        LIMIT ?`,
     );
@@ -947,7 +947,7 @@ export class HistoryFtsStore {
       const msgBySessionStmt = src.prepare(
         `SELECT rowid, id, session_id, type, time_created, data
          FROM session_message
-         WHERE session_id = ? AND time_updated >= ? AND type IN ('user', 'assistant', 'shell')`,
+         WHERE session_id = ? AND time_updated >= ? AND type IN ('user', 'assistant', 'shell', 'synthetic')`,
       );
 
       for (const r of updatedSessions) {
@@ -1006,7 +1006,7 @@ export class HistoryFtsStore {
           .query(
             `SELECT rowid, id, session_id, type, time_created, data
              FROM session_message
-             WHERE rowid > ? AND type IN ('user', 'assistant', 'shell')
+             WHERE rowid > ? AND type IN ('user', 'assistant', 'shell', 'synthetic')
              ORDER BY rowid ASC`,
           )
           .all(lastMsgRowId) as Array<{

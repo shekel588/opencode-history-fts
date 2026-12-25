@@ -185,16 +185,14 @@ describe("HistoryFtsStore & searchHistory", () => {
     expect(hitLegacy.hits.length).toBe(1);
     expect(hitLegacy.hits[0].sessionId).toBe("ses_legacy");
 
-    // Tools & reasoning excluded by default for compact fast conversation-text index
-    expect(searchHistory(store, { query: "PLANCS4D" }).hits.length).toBe(0);
-    expect(searchHistory(store, { query: "reasoningTokenXYZ" }).hits.length).toBe(0);
-
-    // Enabling includeTools indexes structured [{type:'text', text:...}] tool outputs
-    store.updateSettings({ includeTools: true });
+    // Tool output inside structured [{type:'text', text:...}] array indexed by default
     const hitTool = searchHistory(store, { query: "PLANCS4D" });
     expect(hitTool.hits.length).toBe(1);
     expect(hitTool.hits[0].partType).toBe("tool");
     expect(hitTool.hits[0].toolName).toBe("shell");
+
+    // Reasoning excluded by default
+    expect(searchHistory(store, { query: "reasoningTokenXYZ" }).hits.length).toBe(0);
   });
 
   test("toggling includeReasoning triggers rebuild and makes reasoning searchable", () => {
