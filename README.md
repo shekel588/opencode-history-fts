@@ -36,12 +36,13 @@ opencode-history-fts search "подстрока" --limit 20
 opencode-history-fts config includeReasoning=true defaultLimit=50
 ```
 
-## Architecture
+## Architecture & Limits
 
 - **Read-only source access**: `opencode.db` is never modified.
-- **Sidecar FTS5 database**: `~/.local/share/opencode/history-fts.db` (`FTS5 tokenize='trigram'`, WAL mode, external-content triggers).
-- **Incremental delta sync**: tracks `session_v2.time_updated`, `session_message.rowid`, and `session_part.rowid` — idle sync runs in < 2 ms and captures both new and in-place updated parts.
-- **Shared settings**: `~/.config/opencode/history-fts.json` synchronized across Server, TUI, GUI, and CLI.
+- **Atomic sidecar FTS5 database**: `~/.local/share/opencode/history-fts.db` (`FTS5 tokenize='trigram'`, WAL mode, external-content triggers). Full rebuilds run off the main JS event loop in a dedicated Bun Worker into a staging file and swap atomically into place — the live index stays queryable throughout and is preserved on errors or missing source DBs.
+- **Exact incremental delta sync**: `PRAGMA data_version` O(1) idle fast-path plus full session reconciliation for deleted sessions, deleted/edited/emptied messages & parts, and renamed titles/directories. Source DB replacement is detected via file identity (`dev:ino:birthtimeMs`) and earliest session anchor.
+- **Part truncation bounds**: each indexed part is capped at `maxPartChars` (default `8192` UTF-16 chars). Inside tool parts, tool input is capped at `min(maxPartChars, 4096)`, tool output at `min(maxPartChars, 2048)` (or `maxPartChars` when `maxPartChars >= 32768`), and tool error text at `1024`.
+- **Shared settings & uninstall**: `~/.config/opencode/history-fts.json` is shared across Server, TUI, GUI, and CLI. Running `uninstall` removes the plugin entry from `opencode.json` / `opencode.jsonc` while preserving `history-fts.db` and `history-fts.json` on disk.
 
 ## Development
 

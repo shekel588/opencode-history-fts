@@ -21,52 +21,85 @@ interface DocRow {
   content: string;
 }
 
-/** Parse natural date expressions into [startMs, endMs] inclusive bounds. */
+/** Count Unicode code points (not UTF-16 code units — SQLite FTS5 trigram operates on code points). */
+export function unicodeLen(s: string): number {
+  return Array.from(s).length;
+}
+
+function parseCalendarDate(ymd: string): { year: number; month: number; day: number } | null {
+  const m = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const d = new Date(year, month - 1, day, 0, 0, 0, 0);
+  if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+function dayBounds(year: number, month: number, day: number): { start: number; end: number } {
+  const start = new Date(year, month - 1, day, 0, 0, 0, 0).getTime();
+  // Use next calendar day 00:00:00.000 - 1 so 23h/25h DST transition days are exact!
+  const end = new Date(year, month - 1, day + 1, 0, 0, 0, 0).getTime() - 1;
+  return { start, end };
+}
+
+/**
+ * Parse natural date expressions into exact local calendar [startMs, endMs] bounds.
+ * Returns `null` on empty, malformed, or impossible calendar dates (e.g. "2026-02-31", "2026-13", "nonsense").
+ */
 export function parseDateRange(spec?: string): { start: number; end: number } | null {
-  if (!spec?.trim()) return null;
+  if (spec === undefined || spec === null || !spec.trim()) return null;
   const s = spec.trim().toLowerCase();
   const now = new Date();
-  const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const endOfDay = (d: Date) =>
-    new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999).getTime();
 
-  if (s === "today") return { start: startOfDay(now), end: endOfDay(now) };
+  if (s === "today") {
+    return dayBounds(now.getFullYear(), now.getMonth() + 1, now.getDate());
+  }
   if (s === "yesterday") {
-    const y = new Date(now.getTime() - 86_400_000);
-    return { start: startOfDay(y), end: endOfDay(y) };
+    return dayBounds(now.getFullYear(), now.getMonth() + 1, now.getDate() - 1);
   }
 
   const rel = s.match(/^last\s+(\d+)\s+(day|days|week|weeks|month|months)$/);
   if (rel) {
     const n = Number(rel[1]);
+    if (!Number.isFinite(n) || n <= 0) return null;
     const unit = rel[2];
-    const d = new Date(now);
-    if (unit.startsWith("day")) d.setDate(d.getDate() - n);
-    else if (unit.startsWith("week")) d.setDate(d.getDate() - n * 7);
-    else if (unit.startsWith("month")) d.setMonth(d.getMonth() - n);
-    return { start: startOfDay(d), end: endOfDay(now) };
+    const startD = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    if (unit.startsWith("day")) startD.setDate(startD.getDate() - n);
+    else if (unit.startsWith("week")) startD.setDate(startD.getDate() - n * 7);
+    else if (unit.startsWith("month")) startD.setMonth(startD.getMonth() - n);
+    const end = dayBounds(now.getFullYear(), now.getMonth() + 1, now.getDate()).end;
+    return { start: startD.getTime(), end };
   }
 
   const range = s.match(/^(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})$/);
   if (range) {
-    const a = new Date(`${range[1]}T00:00:00`);
-    const b = new Date(`${range[2]}T23:59:59.999`);
-    if (!Number.isNaN(a.getTime()) && !Number.isNaN(b.getTime())) {
-      return { start: a.getTime(), end: b.getTime() };
-    }
+    const a = parseCalendarDate(range[1]);
+    const b = parseCalendarDate(range[2]);
+    if (!a || !b) return null;
+    const start = dayBounds(a.year, a.month, a.day).start;
+    const end = dayBounds(b.year, b.month, b.day).end;
+    if (start > end) return null;
+    return { start, end };
   }
 
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    const d = new Date(`${s}T00:00:00`);
-    if (!Number.isNaN(d.getTime())) {
-      return { start: d.getTime(), end: d.getTime() + 86_400_000 - 1 };
-    }
+    const cal = parseCalendarDate(s);
+    if (!cal) return null;
+    return dayBounds(cal.year, cal.month, cal.day);
   }
 
-  if (/^\d{4}-\d{2}$/.test(s)) {
-    const [yr, mo] = s.split("-").map(Number);
-    const start = new Date(yr, mo - 1, 1).getTime();
-    const end = new Date(yr, mo, 0, 23, 59, 59, 999).getTime();
+  const ym = s.match(/^(\d{4})-(\d{2})$/);
+  if (ym) {
+    const year = Number(ym[1]);
+    const month = Number(ym[2]);
+    if (month < 1 || month > 12) return null;
+    const start = new Date(year, month - 1, 1, 0, 0, 0, 0).getTime();
+    const end = new Date(year, month, 1, 0, 0, 0, 0).getTime() - 1;
     return { start, end };
   }
 
@@ -78,22 +111,138 @@ export function toFtsPhrase(term: string): string {
   return `"${term.replace(/"/g, '""')}"`;
 }
 
-/** Extract longest plain literal anchor (>= 3 chars) from a regex to accelerate FTS pre-filtering. */
-function extractRegexLiteralAnchor(pattern: string): string | null {
-  // Don't pre-filter top-level alternations like `foo|bar`.
-  if (/(^|[^\\])\|/.test(pattern)) return null;
-  const cleaned = pattern
-    .replace(/\\./g, "\u0000")
-    .replace(/\[[^\]]*\]/g, "\u0000")
-    .replace(/[()^$.*+?{}]/g, "\u0000");
-  let best = "";
-  for (const seg of cleaned.split("\u0000")) {
-    if (seg.length > best.length) best = seg;
+/**
+ * Soundness-preserving extraction of a guaranteed literal substring (>= 3 Unicode code points)
+ * from a regular expression to accelerate FTS5 trigram pre-filtering.
+ *
+ * Never extracts characters inside groups/character classes, never extracts characters
+ * followed by optional quantifiers (`?`, `*`, `{0,...}`), and bails on top-level `|` alternation.
+ */
+export function extractGuaranteedLiteral(pattern: string): string | null {
+  let depth = 0;
+  let inClass = false;
+  const segments: string[] = [];
+  let cur = "";
+
+  const flush = () => {
+    if (cur) {
+      segments.push(cur);
+      cur = "";
+    }
+  };
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+
+    if (inClass) {
+      if (ch === "\\") {
+        i++;
+      } else if (ch === "]") {
+        inClass = false;
+      }
+      continue;
+    }
+
+    if (ch === "\\") {
+      flush();
+      const next = pattern[i + 1] ?? "";
+      // Skip multi-char escapes (\uXXXX, \u{...}, \xXX, \p{...}, \P{...}, \k<...>)
+      if (next === "x") {
+        i += 3;
+      } else if (next === "u") {
+        if (pattern[i + 2] === "{") {
+          const close = pattern.indexOf("}", i + 3);
+          i = close >= 0 ? close : pattern.length;
+        } else {
+          i += 5;
+        }
+      } else if ((next === "p" || next === "P") && pattern[i + 2] === "{") {
+        const close = pattern.indexOf("}", i + 3);
+        i = close >= 0 ? close : pattern.length;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "[") {
+      flush();
+      inClass = true;
+      continue;
+    }
+
+    if (ch === "(") {
+      flush();
+      depth++;
+      continue;
+    }
+
+    if (ch === ")") {
+      flush();
+      if (depth > 0) depth--;
+      continue;
+    }
+
+    if (depth > 0) continue;
+
+    // Top-level alternation means no single branch is guaranteed.
+    if (ch === "|") return null;
+
+    if (ch === "^" || ch === "$" || ch === "." || ch === "*" || ch === "+" || ch === "?") {
+      flush();
+      continue;
+    }
+
+    if (ch === "{") {
+      flush();
+      const close = pattern.indexOf("}", i + 1);
+      if (close >= 0) i = close;
+      continue;
+    }
+
+    // Check if THIS literal character (or surrogate pair) is followed by an optional quantifier (?, *, {0...)
+    const cp = pattern.codePointAt(i)!;
+    const charLen = cp > 0xffff ? 2 : 1;
+    const nextIdx = i + charLen;
+    const after = pattern[nextIdx];
+    const isOptional =
+      after === "?" ||
+      after === "*" ||
+      (after === "{" && /^\{0(?:,|\})/.test(pattern.slice(nextIdx)));
+
+    if (isOptional) {
+      flush();
+      i += charLen - 1;
+      continue;
+    }
+
+    cur += pattern.slice(i, i + charLen);
+    i += charLen - 1;
   }
-  return best.length >= 3 ? best : null;
+  flush();
+
+  let best = "";
+  let bestLen = 0;
+  for (const seg of segments) {
+    const ulen = unicodeLen(seg);
+    if (ulen > bestLen) {
+      best = seg;
+      bestLen = ulen;
+    }
+  }
+  return bestLen >= 3 ? best : null;
 }
 
-/** Build a centered single-line snippet around the first occurrence of `needle` (or regex). */
+/** Clamp text cleanly so its length never exceeds `maxChars` (including any ellipsis). */
+export function clampSnippet(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (maxChars <= 0) return "";
+  if (clean.length <= maxChars) return clean;
+  if (maxChars === 1) return "…";
+  return `${clean.slice(0, maxChars - 1)}…`;
+}
+
+/** Build a centered single-line snippet strictly <= `maxChars` around the first occurrence of `needle`. */
 export function buildSnippet(
   content: string,
   needle: string | RegExp,
@@ -116,15 +265,31 @@ export function buildSnippet(
     }
   }
 
-  const half = Math.max(20, Math.floor((maxChars - matchedTerm.length) / 2));
-  const start = idx >= 0 ? Math.max(0, idx - half) : 0;
-  const end =
-    idx >= 0 ? Math.min(content.length, idx + matchedTerm.length + half) : Math.min(content.length, maxChars);
+  if (maxChars <= 0) return { snippet: "", matchedTerm };
+
+  // Reserve room for up to 2 ellipsis characters so final length never exceeds `maxChars`.
+  const innerBudget = Math.max(1, maxChars - 2);
+  let start = 0;
+  let end = Math.min(content.length, innerBudget);
+
+  if (idx >= 0) {
+    const matchWindow = Math.min(matchedTerm.length, innerBudget);
+    const half = Math.max(0, Math.floor((innerBudget - matchWindow) / 2));
+    start = Math.max(0, idx - half);
+    end = Math.min(content.length, start + innerBudget);
+    if (end - start < innerBudget) {
+      start = Math.max(0, end - innerBudget);
+    }
+  }
 
   const raw = content.slice(start, end).replace(/\s+/g, " ").trim();
   const prefix = start > 0 ? "…" : "";
   const suffix = end < content.length ? "…" : "";
-  return { snippet: `${prefix}${raw}${suffix}`, matchedTerm };
+  let snippet = `${prefix}${raw}${suffix}`;
+  if (snippet.length > maxChars) {
+    snippet = clampSnippet(snippet, maxChars);
+  }
+  return { snippet, matchedTerm };
 }
 
 function buildFilterClauses(
@@ -164,38 +329,56 @@ function buildFilterClauses(
   return { clauses, binds };
 }
 
-export function searchHistory(
+function executeQueryOnIndex(
   store: HistoryFtsStore,
   params: SearchParams,
+  syncMs: number,
 ): SearchResponse {
-  const settings = store.getSettings();
-  let syncMs = 0;
-  if (settings.autoSync) {
-    const sync = store.syncIncremental();
-    syncMs = sync.elapsedMs;
-  }
-
   const t0 = performance.now();
+  const settings = store.getSettings();
   const db = store.openIndexDb();
   const limit = Math.max(1, Math.min(200, params.limit ?? settings.defaultLimit));
   const snippetChars = settings.snippetChars;
   const indexedDocs = (db.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
 
-  // Respect includeReasoning setting unless explicitly overridden in query params.
+  // Validate non-empty date filter explicitly.
+  if (params.date?.trim() && parseDateRange(params.date) === null) {
+    throw new Error(`Invalid date filter "${params.date}".`);
+  }
+
+  // Explicit session scope with no active session ID MUST return 0 hits (never leak other sessions).
+  if (params.scope === "session" && !params.sessionId) {
+    return {
+      hits: [],
+      totalMatched: 0,
+      elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
+      syncMs,
+      indexedDocs,
+      mode: "trigram",
+      query: (params.query ?? params.filePath ?? (params.terms ?? []).join(" AND ")).trim(),
+    };
+  }
+
   const effectiveParams: SearchParams = {
     ...params,
     includeReasoning: params.includeReasoning ?? settings.includeReasoning,
   };
 
-  // Mode 1: File trace
+  // Mode 1: File trace (respects explicit role and caseSensitive!)
   if (effectiveParams.filePath?.trim()) {
     const needle = effectiveParams.filePath.trim();
     const traceParams: SearchParams = {
       ...effectiveParams,
-      role: undefined,
       partTypes: ["tool", "patch"],
     };
-    const { hits, total } = runSubstringQuery(db, needle, traceParams, limit, snippetChars, false);
+    const { hits, total } = runSubstringQuery(
+      db,
+      needle,
+      traceParams,
+      limit,
+      snippetChars,
+      !!effectiveParams.caseSensitive,
+    );
     return {
       hits,
       totalMatched: total,
@@ -207,13 +390,22 @@ export function searchHistory(
     };
   }
 
-  // Mode 2: Multi-term AND across a session (terms can appear in different messages of the same session)
-  if (effectiveParams.terms && effectiveParams.terms.length >= 2) {
+  // Mode 2: Multi-term AND (clean first so 1-element `terms: ["foo"]` routes to single-term search!)
+  if (effectiveParams.terms && effectiveParams.terms.length > 0) {
     const cleanTerms = effectiveParams.terms.map((t) => t.trim()).filter(Boolean);
     if (cleanTerms.length >= 2) {
-      return runMultiTermQuery(db, cleanTerms, effectiveParams, limit, snippetChars, syncMs, indexedDocs, t0);
+      return runMultiTermQuery(
+        db,
+        cleanTerms,
+        effectiveParams,
+        limit,
+        snippetChars,
+        syncMs,
+        indexedDocs,
+        t0,
+      );
     }
-    if (cleanTerms.length === 1) {
+    if (cleanTerms.length === 1 && !effectiveParams.query?.trim()) {
       effectiveParams.query = cleanTerms[0];
     }
   }
@@ -236,7 +428,7 @@ export function searchHistory(
     return runRegexQuery(db, query, effectiveParams, limit, snippetChars, syncMs, indexedDocs, t0);
   }
 
-  // Mode 4: Instant FTS5 Trigram (>= 3 chars) or Substring fallback (1-2 chars)
+  // Mode 4: Instant FTS5 Trigram (>= 3 Unicode code points) or Substring fallback (1-2 code points)
   const { hits, total, usedTrigram } = runSubstringQuery(
     db,
     query,
@@ -256,6 +448,55 @@ export function searchHistory(
   };
 }
 
+export function searchHistory(
+  store: HistoryFtsStore,
+  params: SearchParams,
+): SearchResponse {
+  const settings = store.getSettings();
+  let syncMs = 0;
+  if (settings.autoSync) {
+    const sync = store.syncIncremental();
+    syncMs = sync.elapsedMs;
+  }
+  return executeQueryOnIndex(store, params, syncMs);
+}
+
+export async function searchHistoryAsync(
+  store: HistoryFtsStore,
+  params: SearchParams,
+): Promise<SearchResponse> {
+  const settings = store.getSettings();
+  let syncMs = 0;
+  if (settings.autoSync) {
+    const sync = await store.syncIncrementalAsync();
+    syncMs = sync.elapsedMs;
+  }
+  return executeQueryOnIndex(store, params, syncMs);
+}
+
+function rowToHit(
+  r: DocRow,
+  needle: string | RegExp,
+  snippetChars: number,
+  caseSensitive: boolean,
+): SearchHit {
+  const { snippet, matchedTerm } = buildSnippet(r.content, needle, snippetChars, caseSensitive);
+  return {
+    sessionId: r.session_id,
+    sessionTitle: r.session_title,
+    projectId: r.project_id,
+    directory: r.directory,
+    messageId: r.message_id,
+    role: r.role,
+    partType: r.part_type,
+    toolName: r.tool_name,
+    timestamp: r.ts,
+    snippet,
+    matchedTerm,
+    score: 1,
+  };
+}
+
 function runSubstringQuery(
   db: ReturnType<HistoryFtsStore["openIndexDb"]>,
   query: string,
@@ -265,57 +506,68 @@ function runSubstringQuery(
   caseSensitive: boolean,
 ): { hits: SearchHit[]; total: number; usedTrigram: boolean } {
   const { clauses, binds } = buildFilterClauses(params, "d");
-  const useTrigram = query.length >= 3;
+  const useTrigram = unicodeLen(query) >= 3;
 
   if (useTrigram) {
     const phrase = toFtsPhrase(query);
     const whereExtra = clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "";
-    const fetchCap = caseSensitive ? Math.min(2000, limit * 8) : limit;
-    const rows = db
-      .query(
-        `SELECT d.id, d.session_id, d.project_id, d.directory, d.session_title,
-                d.message_id, d.role, d.part_type, d.tool_name, d.ts, d.content
-         FROM docs_fts f
-         JOIN docs d ON d.id = f.rowid
-         WHERE docs_fts MATCH ? ${whereExtra}
-         ORDER BY d.ts DESC
-         LIMIT ?`,
-      )
-      .all(phrase, ...binds, fetchCap) as DocRow[];
 
-    const filtered = caseSensitive ? rows.filter((r) => r.content.includes(query)) : rows;
-    const totalRow = !caseSensitive
-      ? (db
-          .query(
-            `SELECT COUNT(*) AS c
-             FROM docs_fts f
-             JOIN docs d ON d.id = f.rowid
-             WHERE docs_fts MATCH ? ${whereExtra}`,
-          )
-          .get(phrase, ...binds) as { c: number })
-      : { c: filtered.length };
+    if (!caseSensitive) {
+      const rows = db
+        .query(
+          `SELECT d.id, d.session_id, d.project_id, d.directory, d.session_title,
+                  d.message_id, d.role, d.part_type, d.tool_name, d.ts, d.content
+           FROM docs_fts f
+           JOIN docs d ON d.id = f.rowid
+           WHERE docs_fts MATCH ? ${whereExtra}
+           ORDER BY d.ts DESC
+           LIMIT ?`,
+        )
+        .all(phrase, ...binds, limit) as DocRow[];
 
-    const hits: SearchHit[] = filtered.slice(0, limit).map((r) => {
-      const { snippet, matchedTerm } = buildSnippet(r.content, query, snippetChars, caseSensitive);
+      const totalRow = db
+        .query(
+          `SELECT COUNT(*) AS c
+           FROM docs_fts f
+           JOIN docs d ON d.id = f.rowid
+           WHERE docs_fts MATCH ? ${whereExtra}`,
+        )
+        .get(phrase, ...binds) as { c: number };
+
       return {
-        sessionId: r.session_id,
-        sessionTitle: r.session_title,
-        projectId: r.project_id,
-        directory: r.directory,
-        messageId: r.message_id,
-        role: r.role,
-        partType: r.part_type,
-        toolName: r.tool_name,
-        timestamp: r.ts,
-        snippet,
-        matchedTerm,
-        score: 1,
+        hits: rows.map((r) => rowToHit(r, query, snippetChars, false)),
+        total: totalRow.c,
+        usedTrigram: true,
       };
-    });
-    return { hits, total: totalRow.c, usedTrigram: true };
+    }
+
+    // Case-sensitive trigram: stream ALL trigram candidates in ts DESC order so `limit=1` never misses
+    // a match hiding behind case-mismatched rows, and count exact `total`.
+    const stmt = db.prepare(
+      `SELECT d.id, d.session_id, d.project_id, d.directory, d.session_title,
+              d.message_id, d.role, d.part_type, d.tool_name, d.ts, d.content
+       FROM docs_fts f
+       JOIN docs d ON d.id = f.rowid
+       WHERE docs_fts MATCH ? ${whereExtra}
+       ORDER BY d.ts DESC`,
+    );
+    const hits: SearchHit[] = [];
+    let total = 0;
+    try {
+      for (const r of stmt.iterate(phrase, ...binds) as Iterable<DocRow>) {
+        if (!r.content.includes(query)) continue;
+        total++;
+        if (hits.length < limit) {
+          hits.push(rowToHit(r, query, snippetChars, true));
+        }
+      }
+    } finally {
+      stmt.finalize();
+    }
+    return { hits, total, usedTrigram: true };
   }
 
-  // Short query (1–2 chars): direct SQL scan ordered by recency with JS verification for Unicode case folding.
+  // Short query (1–2 Unicode code points): stream filtered rows, count exact total, collect first `limit`.
   const whereExtra = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const lowerQ = query.toLowerCase();
   const stmt = db.prepare(
@@ -326,29 +578,22 @@ function runSubstringQuery(
      ORDER BY d.ts DESC`,
   );
   const hits: SearchHit[] = [];
-  for (const r of stmt.iterate(...binds) as Iterable<DocRow>) {
-    const matched = caseSensitive
-      ? r.content.includes(query)
-      : r.content.toLowerCase().includes(lowerQ);
-    if (!matched) continue;
-    const { snippet, matchedTerm } = buildSnippet(r.content, query, snippetChars, caseSensitive);
-    hits.push({
-      sessionId: r.session_id,
-      sessionTitle: r.session_title,
-      projectId: r.project_id,
-      directory: r.directory,
-      messageId: r.message_id,
-      role: r.role,
-      partType: r.part_type,
-      toolName: r.tool_name,
-      timestamp: r.ts,
-      snippet,
-      matchedTerm,
-      score: 1,
-    });
-    if (hits.length >= limit) break;
+  let total = 0;
+  try {
+    for (const r of stmt.iterate(...binds) as Iterable<DocRow>) {
+      const matched = caseSensitive
+        ? r.content.includes(query)
+        : r.content.toLowerCase().includes(lowerQ);
+      if (!matched) continue;
+      total++;
+      if (hits.length < limit) {
+        hits.push(rowToHit(r, query, snippetChars, caseSensitive));
+      }
+    }
+  } finally {
+    stmt.finalize();
   }
-  return { hits, total: hits.length, usedTrigram: false };
+  return { hits, total, usedTrigram: false };
 }
 
 function runRegexQuery(
@@ -363,64 +608,97 @@ function runRegexQuery(
 ): SearchResponse {
   const re = new RegExp(pattern, params.caseSensitive ? "" : "i");
   const { clauses, binds } = buildFilterClauses(params, "d");
-  const anchor = extractRegexLiteralAnchor(pattern);
+  const anchor = extractGuaranteedLiteral(pattern);
 
-  let rows: Iterable<DocRow>;
-  if (anchor) {
-    const whereExtra = clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "";
-    rows = db
-      .prepare(
+  const stmt = anchor
+    ? db.prepare(
         `SELECT d.id, d.session_id, d.project_id, d.directory, d.session_title,
                 d.message_id, d.role, d.part_type, d.tool_name, d.ts, d.content
          FROM docs_fts f
          JOIN docs d ON d.id = f.rowid
-         WHERE docs_fts MATCH ? ${whereExtra}
+         WHERE docs_fts MATCH ? ${clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : ""}
          ORDER BY d.ts DESC`,
       )
-      .iterate(toFtsPhrase(anchor), ...binds) as Iterable<DocRow>;
-  } else {
-    const whereExtra = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    rows = db
-      .prepare(
+    : db.prepare(
         `SELECT d.id, d.session_id, d.project_id, d.directory, d.session_title,
                 d.message_id, d.role, d.part_type, d.tool_name, d.ts, d.content
          FROM docs d
-         ${whereExtra}
+         ${clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : ""}
          ORDER BY d.ts DESC`,
-      )
-      .iterate(...binds) as Iterable<DocRow>;
-  }
+      );
 
   const hits: SearchHit[] = [];
-  for (const r of rows) {
-    if (!re.test(r.content)) continue;
-    const { snippet, matchedTerm } = buildSnippet(r.content, re, snippetChars, !!params.caseSensitive);
-    hits.push({
-      sessionId: r.session_id,
-      sessionTitle: r.session_title,
-      projectId: r.project_id,
-      directory: r.directory,
-      messageId: r.message_id,
-      role: r.role,
-      partType: r.part_type,
-      toolName: r.tool_name,
-      timestamp: r.ts,
-      snippet,
-      matchedTerm,
-      score: 1,
-    });
-    if (hits.length >= limit) break;
+  let total = 0;
+  try {
+    const rows = (
+      anchor ? stmt.iterate(toFtsPhrase(anchor), ...binds) : stmt.iterate(...binds)
+    ) as Iterable<DocRow>;
+    for (const r of rows) {
+      if (!re.test(r.content)) continue;
+      total++;
+      if (hits.length < limit) {
+        hits.push(rowToHit(r, re, snippetChars, !!params.caseSensitive));
+      }
+    }
+  } finally {
+    stmt.finalize();
   }
 
   return {
     hits,
-    totalMatched: hits.length,
+    totalMatched: total,
     elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
     syncMs,
     indexedDocs,
     mode: "regex",
     query: pattern,
   };
+}
+
+function findMatchingDocInSession(
+  db: ReturnType<HistoryFtsStore["openIndexDb"]>,
+  sessionId: string,
+  term: string,
+  whereAnd: string,
+  binds: Array<string | number>,
+  caseSensitive: boolean,
+): DocRow | null {
+  if (unicodeLen(term) >= 3) {
+    const stmt = db.prepare(
+      `SELECT d.id, d.session_id, d.project_id, d.directory, d.session_title,
+              d.message_id, d.role, d.part_type, d.tool_name, d.ts, d.content
+       FROM docs_fts f
+       JOIN docs d ON d.id = f.rowid
+       WHERE d.session_id = ? AND docs_fts MATCH ? ${whereAnd}
+       ORDER BY d.ts DESC`,
+    );
+    try {
+      for (const r of stmt.iterate(sessionId, toFtsPhrase(term), ...binds) as Iterable<DocRow>) {
+        if (!caseSensitive || r.content.includes(term)) return r;
+      }
+      return null;
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  const lower = term.toLowerCase();
+  const stmt = db.prepare(
+    `SELECT d.id, d.session_id, d.project_id, d.directory, d.session_title,
+            d.message_id, d.role, d.part_type, d.tool_name, d.ts, d.content
+     FROM docs d
+     WHERE d.session_id = ? ${whereAnd}
+     ORDER BY d.ts DESC`,
+  );
+  try {
+    for (const r of stmt.iterate(sessionId, ...binds) as Iterable<DocRow>) {
+      const ok = caseSensitive ? r.content.includes(term) : r.content.toLowerCase().includes(lower);
+      if (ok) return r;
+    }
+    return null;
+  } finally {
+    stmt.finalize();
+  }
 }
 
 function runMultiTermQuery(
@@ -433,32 +711,56 @@ function runMultiTermQuery(
   indexedDocs: number,
   t0: number,
 ): SearchResponse {
+  const caseSensitive = !!params.caseSensitive;
   const { clauses, binds } = buildFilterClauses(params, "d");
   const whereAnd = clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "";
   const whereOnly = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 
-  // Intersect matching session_ids for every term via FTS5 trigram.
+  // Intersect matching session_ids for every term using identical filters and case sensitivity.
   let candidateSessions: Set<string> | null = null;
   for (const term of terms) {
-    let found: Set<string>;
-    if (term.length >= 3) {
-      const rows = db
-        .query(
-          `SELECT DISTINCT d.session_id
+    const found = new Set<string>();
+    if (unicodeLen(term) >= 3) {
+      if (!caseSensitive) {
+        const rows = db
+          .query(
+            `SELECT DISTINCT d.session_id
+             FROM docs_fts f
+             JOIN docs d ON d.id = f.rowid
+             WHERE docs_fts MATCH ? ${whereAnd}`,
+          )
+          .all(toFtsPhrase(term), ...binds) as Array<{ session_id: string }>;
+        for (const r of rows) found.add(r.session_id);
+      } else {
+        const stmt = db.prepare(
+          `SELECT d.session_id, d.content
            FROM docs_fts f
            JOIN docs d ON d.id = f.rowid
            WHERE docs_fts MATCH ? ${whereAnd}`,
-        )
-        .all(toFtsPhrase(term), ...binds) as Array<{ session_id: string }>;
-      found = new Set(rows.map((r) => r.session_id));
+        );
+        try {
+          for (const r of stmt.iterate(toFtsPhrase(term), ...binds) as Iterable<{
+            session_id: string;
+            content: string;
+          }>) {
+            if (r.content.includes(term)) found.add(r.session_id);
+          }
+        } finally {
+          stmt.finalize();
+        }
+      }
     } else {
       const lower = term.toLowerCase();
-      found = new Set<string>();
-      const stmt = db.prepare(
-        `SELECT d.session_id, d.content FROM docs d ${whereOnly}`,
-      );
-      for (const r of stmt.iterate(...binds) as Iterable<{ session_id: string; content: string }>) {
-        if (r.content.toLowerCase().includes(lower)) found.add(r.session_id);
+      const stmt = db.prepare(`SELECT d.session_id, d.content FROM docs d ${whereOnly}`);
+      try {
+        for (const r of stmt.iterate(...binds) as Iterable<{ session_id: string; content: string }>) {
+          const ok = caseSensitive
+            ? r.content.includes(term)
+            : r.content.toLowerCase().includes(lower);
+          if (ok) found.add(r.session_id);
+        }
+      } finally {
+        stmt.finalize();
       }
     }
 
@@ -484,7 +786,6 @@ function runMultiTermQuery(
     };
   }
 
-  // Pick newest representative snippet per matching session.
   const sids = [...candidateSessions];
   const ph = sids.map(() => "?").join(", ");
   const sessionRows = db
@@ -506,57 +807,44 @@ function runMultiTermQuery(
   }>;
 
   const hits: SearchHit[] = [];
-  const firstTerm = terms[0];
-  for (const s of sessionRows) {
-    const sample =
-      firstTerm.length >= 3
-        ? (db
-            .query(
-              `SELECT d.message_id, d.role, d.part_type, d.tool_name, d.ts, d.content
-               FROM docs_fts f
-               JOIN docs d ON d.id = f.rowid
-               WHERE d.session_id = ? AND docs_fts MATCH ?
-               ORDER BY d.ts DESC
-               LIMIT 1`,
-            )
-            .get(s.session_id, toFtsPhrase(firstTerm)) as Omit<
-            DocRow,
-            "id" | "session_id" | "project_id" | "directory" | "session_title"
-          > | null)
-        : null;
+  const perTermBudget = Math.max(20, Math.floor(snippetChars / Math.min(terms.length, 3)));
 
+  for (const s of sessionRows) {
+    let representative: DocRow | null = null;
     const snippets: string[] = [];
+
     for (const term of terms) {
-      const row =
-        term.length >= 3
-          ? (db
-              .query(
-                `SELECT d.content
-                 FROM docs_fts f
-                 JOIN docs d ON d.id = f.rowid
-                 WHERE d.session_id = ? AND docs_fts MATCH ?
-                 ORDER BY d.ts DESC
-                 LIMIT 1`,
-              )
-              .get(s.session_id, toFtsPhrase(term)) as { content: string } | null)
-          : null;
-      if (row) {
-        const { snippet } = buildSnippet(row.content, term, Math.floor(snippetChars / Math.min(terms.length, 3)));
+      const matchedDoc = findMatchingDocInSession(
+        db,
+        s.session_id,
+        term,
+        whereAnd,
+        binds,
+        caseSensitive,
+      );
+      if (matchedDoc) {
+        if (!representative) representative = matchedDoc;
+        const { snippet } = buildSnippet(matchedDoc.content, term, perTermBudget, caseSensitive);
         snippets.push(`[${term}] ${snippet}`);
       }
     }
+
+    const combinedSnippet = clampSnippet(
+      snippets.join(" | ") || s.session_title,
+      snippetChars,
+    );
 
     hits.push({
       sessionId: s.session_id,
       sessionTitle: s.session_title,
       projectId: s.project_id,
       directory: s.directory,
-      messageId: sample?.message_id ?? "",
-      role: sample?.role ?? "assistant",
-      partType: sample?.part_type ?? "text",
-      toolName: sample?.tool_name ?? "",
-      timestamp: sample?.ts ?? s.latest_ts,
-      snippet: snippets.join(" | ") || s.session_title,
+      messageId: representative?.message_id ?? "",
+      role: representative?.role ?? (params.role ?? "assistant"),
+      partType: representative?.part_type ?? "text",
+      toolName: representative?.tool_name ?? "",
+      timestamp: representative?.ts ?? s.latest_ts,
+      snippet: combinedSnippet,
       matchedTerm: terms.join(" + "),
       score: terms.length,
     });

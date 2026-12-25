@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui";
 import { formatBytes, formatHitTag, formatTimestamp } from "../core/format.ts";
+import { loadSettings } from "../core/settings.ts";
 import type {
   HistoryFtsSettings,
   IndexStats,
@@ -39,7 +40,7 @@ function nextScope(cur: SearchScope, hasSession: boolean): SearchScope {
 export default Plugin.define({
   id: "history-fts.tui",
 
-  setup(context: TuiContext) {
+  async setup(context: TuiContext) {
     const rpc = () => context.client.rpc(HistoryFtsRpc);
     const at = () => ({ location: context.location });
 
@@ -85,15 +86,16 @@ export default Plugin.define({
       if (!settings) return;
 
       const curSid = activeSessionId();
-      let scope: SearchScope = overrideScope ?? settings.defaultScope ?? "all";
-      if (scope === "session" && !curSid) scope = "all";
+      const scope: SearchScope = overrideScope ?? settings.defaultScope ?? "all";
       let query = initialQuery.trim();
 
       if (!query) {
         const entered = await context.ui.dialog.prompt({
           title: `Search · ${scopeTitle(scope)} (FTS5)`,
           description:
-            "Instant substring search across titles, messages, and tool calls/outputs.",
+            scope === "session" && !curSid
+              ? "No active session is open. Switch scope (Ctrl+A) or open a session first."
+              : "Instant substring search across titles, messages, and tool calls/outputs.",
           placeholder: "Any substring, Cyrillic, filename, URL, or error...",
         });
         if (!entered || !entered.trim()) return;
@@ -107,7 +109,10 @@ export default Plugin.define({
           searchAllProjects: scope === "all",
           limit: settings.defaultLimit,
         };
-        if (scope === "session" && curSid) payload.sessionId = curSid;
+        if (scope === "session") {
+          if (curSid) payload.sessionId = curSid;
+          else payload.scope = "session";
+        }
         res = (await rpc().search(payload as never, at())) as SearchResponse;
       } catch (err) {
         await context.ui.dialog.alert({
@@ -380,10 +385,17 @@ export default Plugin.define({
       return openSettings();
     }
 
-    let cachedReplaceShortcut = true;
-    void getSettingsSafe().then((s) => {
-      if (s) cachedReplaceShortcut = s.replaceNativeShortcut;
-    });
+    let cachedReplaceShortcut = loadSettings(
+      context.options as Record<string, unknown> | undefined,
+    ).replaceNativeShortcut;
+    try {
+      const initial = (await rpc().getSettings({}, at())) as { settings?: HistoryFtsSettings };
+      if (initial?.settings && typeof initial.settings.replaceNativeShortcut === "boolean") {
+        cachedReplaceShortcut = initial.settings.replaceNativeShortcut;
+      }
+    } catch {
+      // Server may not be ready yet; keep local settings default.
+    }
 
     // High-priority global layer intercepts native TUI `<leader>f` (ctrl+x f), `super+f`, `/find`, and `<leader>l`.
     context.keymap.layer(() => ({

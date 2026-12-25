@@ -259,4 +259,147 @@ describe("HistoryFtsStore & searchHistory", () => {
     const hit = searchHistory(store, { query: "incrementalToken777" });
     expect(hit.hits.length).toBe(1);
   });
+
+  test("P1-1: incremental sync removes deleted sessions, deleted messages, emptied parts, and propagates renames", () => {
+    store.rebuild();
+    expect(searchHistory(store, { query: "legacyMarker999" }).hits.length).toBe(1);
+    expect(searchHistory(store, { query: "IdentityIQ" }).hits.length).toBe(1);
+
+    // Delete ses_legacy entirely, rename ses_v26, and empty msg_a1 part 1
+    srcDb.run("DELETE FROM session_message WHERE session_id = ?", ["ses_legacy"]);
+    srcDb.run("DELETE FROM session_v2 WHERE id = ?", ["ses_legacy"]);
+    srcDb.run("UPDATE session_v2 SET title = ? WHERE id = ?", ["RenamedSessionTitleX", "ses_v26"]);
+    srcDb.run(
+      "UPDATE session_part SET data = ? WHERE message_id = ? AND ordinal = 1",
+      [JSON.stringify({ type: "text", text: "" }), "msg_a1"],
+    );
+
+    const sync = store.syncIncremental();
+    expect(sync.mode).toBe("incremental");
+    expect(sync.docsDeleted).toBeGreaterThanOrEqual(2);
+
+    // Deleted session & emptied part must be gone; renamed title must be searchable
+    expect(searchHistory(store, { query: "legacyMarker999" }).hits.length).toBe(0);
+    expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(0);
+    expect(searchHistory(store, { query: "IdentityIQ" }).hits.length).toBe(0);
+    expect(searchHistory(store, { query: "RenamedSessionTitleX" }).hits.length).toBe(1);
+  });
+
+  test("P1-2: replacing source DB triggers clean rebuild; missing source DB preserves last usable index", () => {
+    store.rebuild();
+    expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(1);
+
+    // Point a store at a brand-new source DB (same schema & rowids) sharing the same indexDbPath
+    const sourceDbPath2 = path.join(tmpDir, "opencode-alt.db");
+    const replacement = new Database(sourceDbPath2);
+    replacement.exec(`
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+      CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `);
+    const now = Date.now();
+    replacement.run("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?)", ["ses_new", "proj_z", "Fresh DB", "D:\\fresh", now, now]);
+    replacement.run("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)", [
+      "msg_new",
+      "ses_new",
+      "user",
+      1,
+      now,
+      now,
+      JSON.stringify({ text: "BrandNewSourceToken555" }),
+    ]);
+
+    store.close();
+    const store2 = new HistoryFtsStore({ sourceDbPath: sourceDbPath2, indexDbPath, settingsPath });
+    try {
+      const sync = store2.syncIncremental();
+      expect(sync.mode).toBe("full");
+      expect(searchHistory(store2, { query: "coupon435" }).hits.length).toBe(0);
+      expect(searchHistory(store2, { query: "BrandNewSourceToken555" }).hits.length).toBe(1);
+    } finally {
+      store2.close();
+      replacement.close(false);
+    }
+
+    // Missing source DB: index must remain searchable, syncIncremental keeps live docs, explicit rebuild throws
+    const missingStore = new HistoryFtsStore({
+      sourceDbPath: path.join(tmpDir, "does-not-exist.db"),
+      indexDbPath,
+      settingsPath,
+    });
+    try {
+      const missingSync = missingStore.syncIncremental();
+      expect(missingSync.docsDeleted).toBe(0);
+      expect(missingSync.totalDocs).toBeGreaterThanOrEqual(2);
+      expect(() => missingStore.rebuild()).toThrow();
+      expect(searchHistory(missingStore, { query: "BrandNewSourceToken555" }).hits.length).toBe(1);
+    } finally {
+      missingStore.close();
+    }
+  });
+
+  test("P1-3 & P1-5: rebuildAsync is atomic, preserves index on failure, rejects cross-process busy lock, and does not block event loop", async () => {
+    store.rebuild();
+    expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(1);
+
+    // Measure timer jitter during async worker rebuild + verify live reads stay non-empty
+    let maxLagMs = 0;
+    let lastTick = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      maxLagMs = Math.max(maxLagMs, now - lastTick);
+      lastTick = now;
+    }, 10);
+
+    const rebuildPromise = store.rebuildAsync();
+    const liveDuringRebuild = searchHistory(store, { query: "coupon435" });
+    const res = await rebuildPromise;
+    clearInterval(timer);
+
+    expect(liveDuringRebuild.hits.length).toBe(1);
+    expect(res.mode).toBe("full");
+    expect(maxLagMs).toBeLessThan(500);
+
+    // Busy lock with alive PID must reject instead of returning fake 0-ms success
+    const lockPath = `${indexDbPath}.lock`;
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
+    await expect(store.rebuildAsync()).rejects.toThrow(/already in progress/i);
+    fs.rmSync(lockPath, { force: true });
+
+    // Failing rebuild against missing source DB must keep prior live index intact
+    const brokenStore = new HistoryFtsStore({
+      sourceDbPath: path.join(tmpDir, "missing-source.db"),
+      indexDbPath,
+      settingsPath,
+    });
+    try {
+      await expect(brokenStore.rebuildAsync()).rejects.toThrow();
+      expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(1);
+    } finally {
+      brokenStore.close();
+    }
+  });
+
+  test("P1-4: explicit session scope without sessionId returns 0 hits; multi-term enforces role and case sensitivity", () => {
+    store.rebuild();
+
+    // Explicit scope="session" without sessionId must never leak other sessions
+    const noSession = searchHistory(store, { query: "coupon435", scope: "session" });
+    expect(noSession.hits.length).toBe(0);
+    expect(noSession.totalMatched).toBe(0);
+
+    // Multi-term with role="user" must not match assistant-only token PLANCS4D
+    const roleFiltered = searchHistory(store, {
+      terms: ["CreditScoreIQ", "PLANCS4D"],
+      role: "user",
+    });
+    expect(roleFiltered.hits.length).toBe(0);
+
+    // Multi-term caseSensitive must reject wrong case
+    const caseFail = searchHistory(store, {
+      terms: ["CreditScoreIQ", "plancs4d"],
+      caseSensitive: true,
+    });
+    expect(caseFail.hits.length).toBe(0);
+  });
 });

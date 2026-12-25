@@ -21,6 +21,7 @@ export const HistoryFtsRpc = Rpc.define({
           query: { type: "string" },
           terms: { type: "array", items: { type: "string" } },
           filePath: { type: "string" },
+          scope: { type: "string", enum: ["all", "project", "session"] },
           searchAllProjects: { type: "boolean" },
           sessionId: { type: "string" },
           role: { type: "string", enum: ["user", "assistant"] },

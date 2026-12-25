@@ -3,6 +3,19 @@ import path from "node:path";
 import { getSettingsPath } from "./paths.ts";
 import { DEFAULT_SETTINGS, type HistoryFtsSettings, type SearchScope } from "./types.ts";
 
+export const VALID_SETTING_KEYS: ReadonlySet<string> = new Set<keyof HistoryFtsSettings>([
+  "includeReasoning",
+  "includeTools",
+  "defaultScope",
+  "searchAllProjectsByDefault",
+  "defaultLimit",
+  "snippetChars",
+  "maxPartChars",
+  "autoSync",
+  "replaceNativeShortcut",
+  "showSidebarSearch",
+]);
+
 function asScope(val: unknown, fallback: SearchScope): SearchScope {
   if (val === "all" || val === "project" || val === "session") return val;
   return fallback;
@@ -26,13 +39,20 @@ export function normalizeSettings(
   base: HistoryFtsSettings = DEFAULT_SETTINGS,
 ): HistoryFtsSettings {
   const r = raw ?? {};
-  const explicitScope = r.defaultScope !== undefined ? asScope(r.defaultScope, base.defaultScope) : undefined;
-  const searchAll =
-    explicitScope !== undefined
-      ? explicitScope === "all"
-      : asBool(r.searchAllProjectsByDefault, base.searchAllProjectsByDefault);
-  const defaultScope: SearchScope =
-    explicitScope ?? (searchAll ? "all" : base.defaultScope === "session" ? "session" : "project");
+  let defaultScope: SearchScope;
+  let searchAll: boolean;
+
+  if (r.defaultScope !== undefined) {
+    defaultScope = asScope(r.defaultScope, base.defaultScope);
+    searchAll = defaultScope === "all";
+  } else if (r.searchAllProjectsByDefault !== undefined) {
+    searchAll = asBool(r.searchAllProjectsByDefault, base.searchAllProjectsByDefault);
+    defaultScope = searchAll ? "all" : base.defaultScope === "session" ? "session" : "project";
+  } else {
+    defaultScope = base.defaultScope;
+    searchAll = base.defaultScope === "all";
+  }
+
   return {
     includeReasoning: asBool(r.includeReasoning, base.includeReasoning),
     includeTools: asBool(r.includeTools, base.includeTools),
@@ -55,7 +75,9 @@ export function loadSettings(
   try {
     if (fs.existsSync(filePath)) {
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      if (parsed && typeof parsed === "object") fileRaw = parsed as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        fileRaw = parsed as Record<string, unknown>;
+      }
     }
   } catch {
     // Corrupt/unreadable file falls back to defaults + plugin options.
@@ -70,14 +92,16 @@ export function saveSettings(
   filePath: string = getSettingsPath(),
 ): { settings: HistoryFtsSettings; requiresRebuild: boolean } {
   const prev = loadSettings(pluginOptions, filePath);
-  const next = normalizeSettings({ ...prev, ...patch }, prev);
+  // Apply ONLY the caller's patch on top of `prev` so legacy `searchAllProjectsByDefault`
+  // isn't shadowed by `prev.defaultScope`.
+  const next = normalizeSettings(patch, prev);
   const requiresRebuild =
     prev.includeReasoning !== next.includeReasoning ||
     prev.includeTools !== next.includeTools ||
     prev.maxPartChars !== next.maxPartChars;
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
   fs.renameSync(tmp, filePath);
   return { settings: next, requiresRebuild };

@@ -4,11 +4,11 @@ import { Plugin } from "@opencode/plugin";
 import { formatSearchMarkdown, formatStatsText } from "../core/format.ts";
 import { HistoryFtsStore } from "../core/index-db.ts";
 import { getIndexDbPath, getSourceDbPath } from "../core/paths.ts";
-import { searchHistory } from "../core/search.ts";
-import type { HistoryFtsSettings, PartKind, SearchParams } from "../core/types.ts";
+import { searchHistoryAsync } from "../core/search.ts";
+import type { HistoryFtsSettings, PartKind, SearchParams, SearchScope } from "../core/types.ts";
 import { HistoryFtsRpc, RPC_ID } from "../rpc/contract.ts";
 
-/** Process-wide store pool keyed by (sourceDb, indexDb) so multi-project setups reuse one SQLite handle. */
+/** Process-wide store pool keyed by (sourceDb, indexDb) so multi-project setups reuse one handle. */
 const storePool = new Map<string, HistoryFtsStore>();
 const warmedKeys = new Set<string>();
 
@@ -56,14 +56,43 @@ export default Plugin.define({
     const locationProjectId = ctx.location.project.id;
     const inGit = hasGitRoot(ctx.location.directory);
 
-    const resolveProjects = (searchAll?: boolean): string[] | null => {
+    /**
+     * Resolve effective scope, projectIds, and sessionId once consistently across RPC and agent tool.
+     * - Explicit `sessionId` or `scope === "session"` restricts strictly to that session (no conflicting projectIds).
+     * - If `defaultScope === "session"` and caller did not override `scope`/`searchAllProjects`, uses `contextSessionId`.
+     * - Explicit `searchAllProjects === true` searches everywhere; `false` restricts to current project.
+     */
+    const resolveScope = (
+      input: { scope?: SearchScope; searchAllProjects?: boolean; sessionId?: string },
+      contextSessionId?: string,
+    ): { scope: SearchScope; projectIds: string[] | null; sessionId?: string } => {
       const settings = store.getSettings();
-      const all = searchAll ?? settings.searchAllProjectsByDefault;
-      if (all) return null;
-      return inGit ? [locationProjectId] : [locationProjectId, "global"];
+      const projectList = inGit ? [locationProjectId] : [locationProjectId, "global"];
+
+      if (input.sessionId) {
+        return { scope: "session", projectIds: null, sessionId: input.sessionId };
+      }
+      if (input.scope === "session") {
+        return { scope: "session", projectIds: null, sessionId: contextSessionId };
+      }
+      if (input.scope === "all" || input.searchAllProjects === true) {
+        return { scope: "all", projectIds: null };
+      }
+      if (input.scope === "project" || input.searchAllProjects === false) {
+        return { scope: "project", projectIds: projectList };
+      }
+
+      // Inherit configured defaultScope
+      if (settings.defaultScope === "session") {
+        return { scope: "session", projectIds: null, sessionId: contextSessionId };
+      }
+      if (settings.defaultScope === "project" || !settings.searchAllProjectsByDefault) {
+        return { scope: "project", projectIds: projectList };
+      }
+      return { scope: "all", projectIds: null };
     };
 
-    // Warm up the index once per server process without blocking plugin startup or HTTP loop.
+    // Warm up the index once per server process in the background worker without blocking startup.
     const warmKey = `${store.sourceDbPath}::${store.indexDbPath}`;
     if (!warmedKeys.has(warmKey)) {
       warmedKeys.add(warmKey);
@@ -78,8 +107,13 @@ export default Plugin.define({
       search: async (raw, call) => {
         try {
           const input = (raw ?? {}) as Omit<SearchParams, "projectIds">;
-          const projectIds = resolveProjects(input.searchAllProjects);
-          return searchHistory(store, { ...input, projectIds }) as never;
+          const resolved = resolveScope(input);
+          return (await searchHistoryAsync(store, {
+            ...input,
+            scope: resolved.scope,
+            projectIds: resolved.projectIds,
+            sessionId: resolved.sessionId,
+          })) as never;
         } catch (err) {
           return call.error("failed", errMsg(err), { message: errMsg(err) });
         }
@@ -128,7 +162,7 @@ export default Plugin.define({
       editor.add({
         name: "history_search",
         description:
-          "Instant SQLite FTS5 trigram search across ALL OpenCode conversation histories (titles, user prompts, assistant replies, tool calls/outputs, and optionally reasoning). Finds any exact substring (including Cyrillic and mid-word fragments) in milliseconds across both OpenCode V2.6+ session_part and legacy inline messages.",
+          "Instant SQLite FTS5 trigram search across OpenCode conversation histories (titles, user prompts, assistant replies, tool calls/outputs, and optionally reasoning). Finds substrings (including Cyrillic and mid-word fragments) across V2.6+ session_part, legacy inline messages, and V1.",
         input: {
           type: "object",
           properties: {
@@ -140,16 +174,25 @@ export default Plugin.define({
               type: "array",
               items: { type: "string" },
               description:
-                "Multi-term AND across a session: returns sessions containing ALL listed substrings (can be in different messages).",
+                "One or more terms; 2+ terms perform multi-term AND across a session (1 term searches as a single query).",
             },
             filePath: {
               type: "string",
               description: "Trace which sessions read, edited, or referenced a file path.",
             },
+            scope: {
+              type: "string",
+              enum: ["all", "project", "session"],
+              description: "Search scope override: 'all', 'project', or 'session'.",
+            },
+            sessionId: {
+              type: "string",
+              description: "Restrict search strictly to a specific session ID.",
+            },
             searchAllProjects: {
               type: "boolean",
               description:
-                "Search across all projects on this machine (defaults to configured searchAllProjectsByDefault).",
+                "Search across all projects on this machine (defaults to configured defaultScope).",
             },
             role: {
               type: "string",
@@ -191,11 +234,13 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { codemode: true },
-        execute: async (raw) => {
+        execute: async (raw, toolCtx) => {
           const args = (raw ?? {}) as {
             query?: string;
             terms?: string[];
             filePath?: string;
+            scope?: SearchScope;
+            sessionId?: string;
             searchAllProjects?: boolean;
             role?: "user" | "assistant";
             partTypes?: PartKind[];
@@ -205,11 +250,20 @@ export default Plugin.define({
             date?: string;
             limit?: number;
           };
-          if (!args.query && !args.filePath && !(args.terms && args.terms.length > 0)) {
+          const cleanTerms = Array.isArray(args.terms)
+            ? args.terms.map((t) => (typeof t === "string" ? t.trim() : "")).filter(Boolean)
+            : [];
+          if (!args.query?.trim() && !args.filePath?.trim() && cleanTerms.length === 0) {
             return { content: "Error: provide 'query', 'terms', or 'filePath'." };
           }
-          const projectIds = resolveProjects(args.searchAllProjects);
-          const res = searchHistory(store, { ...args, projectIds });
+          const resolved = resolveScope(args, toolCtx?.sessionID);
+          const res = await searchHistoryAsync(store, {
+            ...args,
+            terms: cleanTerms.length > 0 ? cleanTerms : undefined,
+            scope: resolved.scope,
+            projectIds: resolved.projectIds,
+            sessionId: resolved.sessionId,
+          });
           return { content: formatSearchMarkdown(res) };
         },
       });
@@ -254,7 +308,7 @@ export default Plugin.define({
           if (action === "sync") {
             const r = await store.syncIncrementalAsync();
             return {
-              content: `Incremental sync (${r.mode}): ${r.docsUpserted} updated, ${r.totalDocs.toLocaleString()} total docs in ${r.elapsedMs} ms.`,
+              content: `Incremental sync (${r.mode}): ${r.docsUpserted} updated, ${r.docsDeleted} deleted, ${r.totalDocs.toLocaleString()} total docs in ${r.elapsedMs} ms.`,
             };
           }
           if (action === "update") {

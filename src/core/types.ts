@@ -42,6 +42,7 @@ export interface SearchParams {
   query?: string;
   terms?: string[];
   filePath?: string;
+  scope?: SearchScope;
   searchAllProjects?: boolean;
   projectIds?: string[] | null;
   sessionId?: string;
@@ -98,6 +99,7 @@ export interface IndexSyncResult {
   mode: "incremental" | "full";
   sessionsScanned: number;
   docsUpserted: number;
+  docsDeleted: number;
   elapsedMs: number;
   totalDocs: number;
 }

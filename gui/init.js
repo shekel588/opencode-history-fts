@@ -192,9 +192,20 @@ module.exports = plugin.defineWindow((ctx) => {
   const Dialog = ctx.GetService("Dialog");
   const Toast = ctx.GetService("Toast");
   const I18n = ctx.GetService("I18n");
+  const Store = typeof ctx.GetService === "function" ? ctx.GetService("Store") : null;
+  const prefs = Store && typeof Store.Value === "function"
+    ? Store.Value("prefs", { replaceNativeShortcut: true })
+    : null;
 
   const changed = ctx.CreateSignal();
   const queryEditor = ctx.CreateEditor("");
+
+  const initialReplaceShortcut =
+    ctx.options && typeof ctx.options.replaceNativeShortcut === "boolean"
+      ? ctx.options.replaceNativeShortcut
+      : prefs && typeof prefs.Get?.()?.replaceNativeShortcut === "boolean"
+        ? prefs.Get().replaceNativeShortcut
+        : true;
 
   const isRu = () => {
     const tag = String(I18n.Locale()?.tag || I18n.Locale()?.id || "").toLowerCase();
@@ -205,9 +216,11 @@ module.exports = plugin.defineWindow((ctx) => {
 
   /** @type {{
    *   project: { directory: string; server?: string } | undefined;
+   *   routedSessionId: string | null;
    *   stats: any;
    *   statsLoading: boolean;
    *   statsError: string | null;
+   *   statsAttempted: boolean;
    *   busy: boolean;
    *   scope: "all" | "project" | "session";
    *   role: "all" | "user" | "assistant";
@@ -219,9 +232,11 @@ module.exports = plugin.defineWindow((ctx) => {
    * }} */
   const state = {
     project: undefined,
+    routedSessionId: null,
     stats: null,
     statsLoading: false,
     statsError: null,
+    statsAttempted: false,
     busy: false,
     scope: "all",
     role: "all",
@@ -232,11 +247,25 @@ module.exports = plugin.defineWindow((ctx) => {
     selected: 0,
   };
 
+  let searchSeq = 0;
+  function invalidateResults() {
+    searchSeq++;
+    state.result = null;
+    state.searchError = null;
+    state.searching = false;
+    state.selected = 0;
+  }
+
   function trackProject() {
     const s = Sessions.Routed();
+    const prevSid = state.routedSessionId;
+    state.routedSessionId = s?.id || null;
     if (s && s.directory) state.project = { directory: s.directory, server: s.serverId };
     else if (Composer.Active() && Composer.Directory()) {
       state.project = { directory: Composer.Directory(), server: Servers.Current() ?? undefined };
+    }
+    if (prevSid !== state.routedSessionId && state.result) {
+      invalidateResults();
     }
   }
   trackProject();
@@ -265,8 +294,32 @@ module.exports = plugin.defineWindow((ctx) => {
     return j && j.output !== undefined ? j.output : j?.data?.output;
   }
 
+  /** @type {Contribution | null} */
+  let searchCmdContribution = null;
+  let registeredWithBind = initialReplaceShortcut;
+
+  /** @param {boolean} withBind */
+  function registerSearchCommand(withBind) {
+    if (searchCmdContribution && typeof searchCmdContribution.Withdraw === "function") {
+      searchCmdContribution.Withdraw();
+    }
+    registeredWithBind = withBind;
+    searchCmdContribution = ctx.AddCommand({
+      id: "search",
+      title: t("cmdSearch"),
+      description: t("cmdSearchDesc"),
+      keywords: "history search fts conversations chats поиск бесед история",
+      group: "History",
+      section: "navigation",
+      ...(withBind ? { bind: "mod+shift+f" } : {}),
+      slash: { name: "history", arguments: true },
+      run: (input) => openSearchModal(typeof input === "string" ? input : undefined),
+    });
+  }
+
   async function loadStats() {
     if (state.statsLoading || !Server.IsLive()) return;
+    state.statsAttempted = true;
     state.statsLoading = true;
     state.statsError = null;
     changed.Fire();
@@ -276,6 +329,12 @@ module.exports = plugin.defineWindow((ctx) => {
       if (stats?.settings) {
         const ds = stats.settings.defaultScope;
         state.scope = ds === "project" || ds === "session" ? ds : "all";
+        if (typeof stats.settings.replaceNativeShortcut === "boolean") {
+          if (prefs) prefs.Set({ replaceNativeShortcut: stats.settings.replaceNativeShortcut });
+          if (stats.settings.replaceNativeShortcut !== registeredWithBind) {
+            registerSearchCommand(stats.settings.replaceNativeShortcut);
+          }
+        }
       }
     } catch (err) {
       state.statsError = err instanceof Error ? err.message : String(err);
@@ -337,14 +396,11 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  let searchSeq = 0;
   /** @param {string} [explicit] */
   async function runSearch(explicit) {
     const q = (explicit !== undefined ? explicit : queryEditor.Text()).trim();
     if (!q) {
-      state.result = null;
-      state.searchError = null;
-      state.selected = 0;
+      invalidateResults();
       changed.Fire();
       return;
     }
@@ -356,6 +412,7 @@ module.exports = plugin.defineWindow((ctx) => {
       /** @type {Record<string, unknown>} */
       const payload = {
         query: q,
+        scope: state.scope,
         searchAllProjects: state.scope === "all",
         regex: state.regex,
       };
@@ -395,25 +452,22 @@ module.exports = plugin.defineWindow((ctx) => {
   queryEditor.Changed.Connect((text) => {
     if (debounceTimer) clearTimeout(debounceTimer);
     const trimmed = String(text ?? queryEditor.Text() ?? "").trim();
-    if (!trimmed) {
-      state.result = null;
-      state.searchError = null;
-      state.selected = 0;
+    // Always invalidate previous results immediately on clear or <2-char edit so stale hits can't linger or be opened.
+    if (trimmed.length < 2) {
+      invalidateResults();
       changed.Fire();
       return;
     }
-    if (trimmed.length >= 2) {
-      debounceTimer = setTimeout(() => {
-        debounceTimer = null;
-        void runSearch(trimmed);
-      }, 100);
-    }
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void runSearch(trimmed);
+    }, 100);
   });
   queryEditor.Submitted.Connect((text) => {
     if (debounceTimer) clearTimeout(debounceTimer);
     const hits = state.result?.hits || [];
-    const currentText = String(text || "").trim();
-    if (hits.length > 0 && state.result?.query === currentText) {
+    const currentText = String(text ?? queryEditor.Text() ?? "").trim();
+    if (!state.searching && hits.length > 0 && state.result?.query === currentText) {
       openHit(hits[Math.min(state.selected, hits.length - 1)]);
       return;
     }
@@ -463,6 +517,8 @@ module.exports = plugin.defineWindow((ctx) => {
         ],
         onChange: (ev) => {
           state.scope = ev.value === "project" ? "project" : ev.value === "session" ? "session" : "all";
+          invalidateResults();
+          changed.Fire();
           void runSearch();
         },
       }),
@@ -476,6 +532,8 @@ module.exports = plugin.defineWindow((ctx) => {
         ],
         onChange: (ev) => {
           state.role = ev.value === "user" ? "user" : ev.value === "assistant" ? "assistant" : "all";
+          invalidateResults();
+          changed.Fire();
           void runSearch();
         },
       }),
@@ -488,6 +546,8 @@ module.exports = plugin.defineWindow((ctx) => {
         ],
         onChange: (ev) => {
           state.regex = ev.value === "regex";
+          invalidateResults();
+          changed.Fire();
           void runSearch();
         },
       }),
@@ -656,7 +716,7 @@ module.exports = plugin.defineWindow((ctx) => {
   // --- Settings Page ---------------------------------------------------------------------------
 
   function renderSettingsPage() {
-    if (!state.stats && !state.statsLoading && Server.IsLive()) {
+    if (!state.stats && !state.statsLoading && !state.statsError && !state.statsAttempted && Server.IsLive()) {
       void loadStats();
     }
     if (!state.stats) {
@@ -905,17 +965,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   // --- Commands & Native Shortcut Override -----------------------------------------------------
 
-  ctx.AddCommand({
-    id: "search",
-    title: t("cmdSearch"),
-    description: t("cmdSearchDesc"),
-    keywords: "history search fts conversations chats поиск бесед история",
-    group: "History",
-    section: "navigation",
-    bind: "mod+shift+f",
-    slash: { name: "history", arguments: true },
-    run: (input) => openSearchModal(typeof input === "string" ? input : undefined),
-  });
+  registerSearchCommand(initialReplaceShortcut);
 
   ctx.AddCommand({
     id: "panel",
