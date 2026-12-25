@@ -24,11 +24,11 @@ export interface HistoryFtsSettings {
 
 export const DEFAULT_SETTINGS: HistoryFtsSettings = {
   includeReasoning: false,
-  includeTools: true,
+  includeTools: false,
   searchAllProjectsByDefault: true,
   defaultLimit: 30,
   snippetChars: 160,
-  maxPartChars: 32768,
+  maxPartChars: 8192,
   autoSync: true,
   replaceNativeShortcut: true,
   showSidebarSearch: true,

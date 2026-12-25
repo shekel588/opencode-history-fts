@@ -23,12 +23,22 @@ export interface EngineOptions {
   pluginOptions?: Record<string, unknown>;
 }
 
-const INIT_DDL = `
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA temp_store = MEMORY;
-PRAGMA busy_timeout = 15000;
+const TRIGGERS_DDL = `
+CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN
+  INSERT INTO docs_fts(rowid, content) VALUES (new.id, new.content);
+END;
 
+CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
+  INSERT INTO docs_fts(docs_fts, rowid, content) VALUES ('delete', old.id, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
+  INSERT INTO docs_fts(docs_fts, rowid, content) VALUES ('delete', old.id, old.content);
+  INSERT INTO docs_fts(rowid, content) VALUES (new.id, new.content);
+END;
+`;
+
+const TABLES_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -60,19 +70,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
   content_rowid='id',
   tokenize='trigram'
 );
+`;
 
-CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN
-  INSERT INTO docs_fts(rowid, content) VALUES (new.id, new.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
-  INSERT INTO docs_fts(docs_fts, rowid, content) VALUES ('delete', old.id, old.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
-  INSERT INTO docs_fts(docs_fts, rowid, content) VALUES ('delete', old.id, old.content);
-  INSERT INTO docs_fts(rowid, content) VALUES (new.id, new.content);
-END;
+const INIT_DDL = `
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA busy_timeout = 15000;
+${TABLES_DDL}
+${TRIGGERS_DDL}
 `;
 
 function settingsFingerprint(s: HistoryFtsSettings): string {
@@ -292,6 +298,40 @@ export class HistoryFtsStore {
     }
   }
 
+  /** Drop & recreate tables without triggers for fast bulk FTS5 rebuild with zero delete-tombstone WAL. */
+  private resetForBulkLoad(idx: Database, settings: HistoryFtsSettings): void {
+    idx.exec(`
+      DROP TRIGGER IF EXISTS docs_ai;
+      DROP TRIGGER IF EXISTS docs_ad;
+      DROP TRIGGER IF EXISTS docs_au;
+      DROP TABLE IF EXISTS docs_fts;
+      DROP TABLE IF EXISTS docs;
+      DROP TABLE IF EXISTS meta;
+    `);
+    idx.exec(TABLES_DDL);
+    idx.exec("BEGIN IMMEDIATE;");
+    try {
+      this.setMeta(idx, "schema_version", String(INDEX_SCHEMA_VERSION));
+      this.setMeta(idx, "fingerprint", settingsFingerprint(settings));
+      idx.exec("COMMIT;");
+    } catch (err) {
+      idx.exec("ROLLBACK;");
+      throw err;
+    }
+  }
+
+  /** Finalize bulk load: build compact FTS5 trigram index in one pass, restore triggers, compact file. */
+  private finalizeBulkFts(idx: Database): void {
+    idx.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild');");
+    idx.exec(TRIGGERS_DDL);
+    try {
+      idx.exec("VACUUM;");
+      idx.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // ignore if another reader is attached
+    }
+  }
+
   /**
    * Non-blocking chunked full rebuild that yields to the event loop between small batches
    * so OpenCode Server HTTP/RPC requests remain 100% responsive during initial indexing.
@@ -310,19 +350,10 @@ export class HistoryFtsStore {
       const settings = this.getSettings();
       const schema = this.detectSourceSchema(src);
 
-      idx.exec("BEGIN IMMEDIATE;");
-      try {
-        idx.exec("DELETE FROM docs;");
-        idx.exec("DELETE FROM meta;");
-        this.setMeta(idx, "schema_version", String(INDEX_SCHEMA_VERSION));
-        this.setMeta(idx, "fingerprint", settingsFingerprint(settings));
-        idx.exec("COMMIT;");
-      } catch (err) {
-        idx.exec("ROLLBACK;");
-        throw err;
-      }
+      this.resetForBulkLoad(idx, settings);
 
       if (!src || schema === "missing") {
+        this.finalizeBulkFts(idx);
         this.setMeta(idx, "last_synced_at", String(Date.now()));
         return {
           mode: "full",
@@ -333,7 +364,9 @@ export class HistoryFtsStore {
         };
       }
       if (schema === "v1-legacy") {
-        return this.rebuildV1(src, idx, settings, t0);
+        const res = this.rebuildV1(src, idx, settings, t0);
+        this.finalizeBulkFts(idx);
+        return res;
       }
 
       const sessions = this.loadAllV2Sessions(src);
@@ -369,7 +402,7 @@ export class HistoryFtsStore {
       }
       await yieldLoop();
 
-      const BATCH = 500;
+      const BATCH = 1000;
       let cursor = 0;
       const msgQuery = src.prepare(
         `SELECT rowid, id, session_id, type, time_created, data
@@ -451,6 +484,9 @@ export class HistoryFtsStore {
         }
       }
 
+      await yieldLoop();
+      this.finalizeBulkFts(idx);
+
       idx.exec("BEGIN IMMEDIATE;");
       try {
         this.setMeta(idx, "source_schema", schema);
@@ -484,20 +520,10 @@ export class HistoryFtsStore {
     const settings = this.getSettings();
     const schema = this.detectSourceSchema(src);
 
-    // Clear existing docs and reset FTS cleanly inside one transaction.
-    idx.exec("BEGIN IMMEDIATE;");
-    try {
-      idx.exec("DELETE FROM docs;");
-      idx.exec("DELETE FROM meta;");
-      this.setMeta(idx, "schema_version", String(INDEX_SCHEMA_VERSION));
-      this.setMeta(idx, "fingerprint", settingsFingerprint(settings));
-      idx.exec("COMMIT;");
-    } catch (err) {
-      idx.exec("ROLLBACK;");
-      throw err;
-    }
+    this.resetForBulkLoad(idx, settings);
 
     if (!src || schema === "missing") {
+      this.finalizeBulkFts(idx);
       this.setMeta(idx, "last_synced_at", String(Date.now()));
       return {
         mode: "full",
@@ -509,7 +535,9 @@ export class HistoryFtsStore {
     }
 
     if (schema === "v1-legacy") {
-      return this.rebuildV1(src, idx, settings, t0);
+      const res = this.rebuildV1(src, idx, settings, t0);
+      this.finalizeBulkFts(idx);
+      return res;
     }
 
     const sessions = this.loadAllV2Sessions(src);
@@ -632,6 +660,8 @@ export class HistoryFtsStore {
         }
       }
     }
+
+    this.finalizeBulkFts(idx);
 
     const now = Date.now();
     idx.exec("BEGIN IMMEDIATE;");

@@ -171,7 +171,7 @@ describe("HistoryFtsStore & searchHistory", () => {
   test("indexes BOTH V2.6 session_part and legacy inline content, matches Cyrillic mid-word substrings", () => {
     const res = store.rebuild();
     expect(res.sessionsScanned).toBe(2);
-    expect(res.totalDocs).toBeGreaterThanOrEqual(5);
+    expect(res.totalDocs).toBeGreaterThanOrEqual(4);
 
     // Mid-word Cyrillic case-insensitive match inside V2.6 session_part text
     const hit1 = searchHistory(store, { query: "ндпоинт" });
@@ -180,20 +180,21 @@ describe("HistoryFtsStore & searchHistory", () => {
     expect(hit1.hits[0].sessionId).toBe("ses_v26");
     expect(hit1.hits[0].partType).toBe("text");
 
-    // Tool output inside structured [{type:'text', text:...}] array
-    const hitTool = searchHistory(store, { query: "PLANCS4D" });
-    expect(hitTool.hits.length).toBe(1);
-    expect(hitTool.hits[0].partType).toBe("tool");
-    expect(hitTool.hits[0].toolName).toBe("shell");
-
     // Legacy V2.0-2.5 inline assistant content
     const hitLegacy = searchHistory(store, { query: "legacyMarker999" });
     expect(hitLegacy.hits.length).toBe(1);
     expect(hitLegacy.hits[0].sessionId).toBe("ses_legacy");
 
-    // Reasoning excluded by default
-    const hitReasonOff = searchHistory(store, { query: "reasoningTokenXYZ" });
-    expect(hitReasonOff.hits.length).toBe(0);
+    // Tools & reasoning excluded by default for compact fast conversation-text index
+    expect(searchHistory(store, { query: "PLANCS4D" }).hits.length).toBe(0);
+    expect(searchHistory(store, { query: "reasoningTokenXYZ" }).hits.length).toBe(0);
+
+    // Enabling includeTools indexes structured [{type:'text', text:...}] tool outputs
+    store.updateSettings({ includeTools: true });
+    const hitTool = searchHistory(store, { query: "PLANCS4D" });
+    expect(hitTool.hits.length).toBe(1);
+    expect(hitTool.hits[0].partType).toBe("tool");
+    expect(hitTool.hits[0].toolName).toBe("shell");
   });
 
   test("toggling includeReasoning triggers rebuild and makes reasoning searchable", () => {
@@ -208,6 +209,7 @@ describe("HistoryFtsStore & searchHistory", () => {
   });
 
   test("supports multi-term AND across different messages in the same session", () => {
+    store.updateSettings({ includeTools: true });
     store.rebuild();
     const res = searchHistory(store, { terms: ["CreditScoreIQ", "PLANCS4D"] });
     expect(res.mode).toBe("multiterm");
@@ -216,6 +218,7 @@ describe("HistoryFtsStore & searchHistory", () => {
   });
 
   test("supports filePath tracing, regex, and 1-2 char fallback", () => {
+    store.updateSettings({ includeTools: true });
     store.rebuild();
     const trace = searchHistory(store, { filePath: "check-coupons.ts" });
     expect(trace.mode).toBe("filetrace");
