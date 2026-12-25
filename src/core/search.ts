@@ -134,6 +134,10 @@ function buildFilterClauses(
   const clauses: string[] = [];
   const binds: Array<string | number> = [];
 
+  if (params.sessionId) {
+    clauses.push(`${tableAlias}.session_id = ?`);
+    binds.push(params.sessionId);
+  }
   if (params.projectIds && params.projectIds.length > 0) {
     const placeholders = params.projectIds.map(() => "?").join(", ");
     clauses.push(`${tableAlias}.project_id IN (${placeholders})`);

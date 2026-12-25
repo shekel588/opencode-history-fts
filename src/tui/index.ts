@@ -6,6 +6,7 @@ import type {
   IndexSyncResult,
   SearchHit,
   SearchResponse,
+  SearchScope,
 } from "../core/types.ts";
 import { HistoryFtsRpc } from "../rpc/contract.ts";
 
@@ -21,12 +22,31 @@ function clip(text: string, max: number): string {
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
+const SCOPES: readonly SearchScope[] = ["all", "project", "session"];
+
+function scopeTitle(scope: SearchScope): string {
+  if (scope === "all") return "All Sessions";
+  if (scope === "project") return "Current Project";
+  return "Current Session";
+}
+
+function nextScope(cur: SearchScope, hasSession: boolean): SearchScope {
+  const allowed: readonly SearchScope[] = hasSession ? SCOPES : ["all", "project"];
+  const idx = allowed.indexOf(cur);
+  return allowed[(idx + 1) % allowed.length];
+}
+
 export default Plugin.define({
   id: "history-fts.tui",
 
   setup(context: TuiContext) {
     const rpc = () => context.client.rpc(HistoryFtsRpc);
     const at = () => ({ location: context.location });
+
+    const activeSessionId = (): string | undefined => {
+      const r = context.ui.router.current();
+      return r.type === "session" ? r.sessionID : undefined;
+    };
 
     const toast = (
       message: string,
@@ -60,19 +80,21 @@ export default Plugin.define({
       }
     }
 
-    async function openSearch(initialQuery = "", overrideAllProjects?: boolean): Promise<void> {
+    async function openSearch(initialQuery = "", overrideScope?: SearchScope): Promise<void> {
       const settings = await getSettingsSafe();
       if (!settings) return;
 
-      let allProjects = overrideAllProjects ?? settings.searchAllProjectsByDefault;
+      const curSid = activeSessionId();
+      let scope: SearchScope = overrideScope ?? settings.defaultScope ?? "all";
+      if (scope === "session" && !curSid) scope = "all";
       let query = initialQuery.trim();
 
       if (!query) {
         const entered = await context.ui.dialog.prompt({
-          title: `History Search (FTS5) · ${allProjects ? "All Projects" : "Current Project"}`,
+          title: `Search · ${scopeTitle(scope)} (FTS5)`,
           description:
-            "Instant substring search across titles, user prompts, assistant replies, and tools.",
-          placeholder: "Type any word, fragment, Cyrillic text, URL, or error...",
+            "Instant substring search across titles, messages, and tool calls/outputs.",
+          placeholder: "Any substring, Cyrillic, filename, URL, or error...",
         });
         if (!entered || !entered.trim()) return;
         query = entered.trim();
@@ -80,14 +102,13 @@ export default Plugin.define({
 
       let res: SearchResponse;
       try {
-        res = (await rpc().search(
-          {
-            query,
-            searchAllProjects: allProjects,
-            limit: settings.defaultLimit,
-          },
-          at(),
-        )) as SearchResponse;
+        const payload: Record<string, unknown> = {
+          query,
+          searchAllProjects: scope === "all",
+          limit: settings.defaultLimit,
+        };
+        if (scope === "session" && curSid) payload.sessionId = curSid;
+        res = (await rpc().search(payload as never, at())) as SearchResponse;
       } catch (err) {
         await context.ui.dialog.alert({
           title: "Search Error",
@@ -96,15 +117,17 @@ export default Plugin.define({
         return;
       }
 
+      const rotated = nextScope(scope, !!curSid);
+
       if (res.hits.length === 0) {
         const nextAction = await context.ui.dialog.select<string>({
-          title: `No matches for "${query}" (${res.elapsedMs} ms · ${res.indexedDocs.toLocaleString()} docs)`,
+          title: `No matches for "${query}" [${scopeTitle(scope)}] (${res.elapsedMs} ms · ${res.indexedDocs.toLocaleString()} docs)`,
           options: [
             { title: "New search", value: "again", description: "Try another substring" },
             {
-              title: allProjects ? "Switch to current project only" : "Search across ALL projects",
+              title: `Switch scope → ${scopeTitle(rotated)}`,
               value: "toggle-scope",
-              description: "Re-run with opposite scope",
+              description: "Re-run query in another scope",
             },
             {
               title: "Rebuild FTS5 index",
@@ -114,11 +137,11 @@ export default Plugin.define({
             { title: "Open History Search Settings", value: "settings" },
           ],
         });
-        if (nextAction === "again") return openSearch("", allProjects);
-        if (nextAction === "toggle-scope") return openSearch(query, !allProjects);
+        if (nextAction === "again") return openSearch("", scope);
+        if (nextAction === "toggle-scope") return openSearch(query, rotated);
         if (nextAction === "rebuild") {
           await runSync(true);
-          return openSearch(query, allProjects);
+          return openSearch(query, scope);
         }
         if (nextAction === "settings") return openSettings();
         return;
@@ -137,10 +160,9 @@ export default Plugin.define({
         };
       });
 
-      const scopeLabel = allProjects ? "All Projects" : "Current Project";
       const chosen = await context.ui.dialog.select<string>({
-        title: `History: "${clip(query, 32)}" — ${res.totalMatched} matches in ${res.elapsedMs} ms (${scopeLabel})`,
-        placeholder: "Filter shown results, or press Ctrl+F for new query",
+        title: `Search: "${clip(query, 30)}" — ${res.totalMatched} matches in ${res.elapsedMs} ms (${scopeTitle(scope)})`,
+        placeholder: "Filter shown results · Ctrl+F new query · Ctrl+A switch scope",
         options,
         actions: [
           {
@@ -149,16 +171,16 @@ export default Plugin.define({
             selection: "none",
             onTrigger: () => {
               context.ui.dialog.clear();
-              void openSearch("", allProjects);
+              void openSearch("", scope);
             },
           },
           {
             bind: "ctrl+a",
-            title: allProjects ? "Current project" : "All projects",
+            title: `Scope → ${scopeTitle(rotated)}`,
             selection: "none",
             onTrigger: () => {
               context.ui.dialog.clear();
-              void openSearch(query, !allProjects);
+              void openSearch(query, rotated);
             },
           },
           {
@@ -214,11 +236,11 @@ export default Plugin.define({
         .join(" · ");
 
       type Action =
+        | "cycle-scope"
+        | "toggle-shortcut"
         | "toggle-tools"
         | "toggle-reasoning"
-        | "toggle-all-projects"
         | "toggle-autosync"
-        | "toggle-shortcut"
         | "cycle-limit"
         | "cycle-snippet"
         | "cycle-maxpart"
@@ -231,15 +253,15 @@ export default Plugin.define({
         title: `History Search Settings · ${stats.totalDocs.toLocaleString()} docs (${formatBytes(stats.indexDbBytes)})`,
         options: [
           {
-            title: `Intercept native search shortcut (<leader>l): [${onOff(s.replaceNativeShortcut)}]`,
-            value: "toggle-shortcut",
-            description: "When ON, <leader>l opens FTS5 full-text search instead of title-only list.",
+            title: `Default search scope: [${scopeTitle(s.defaultScope ?? "all")}]`,
+            value: "cycle-scope",
+            description: "Cycle between All Sessions / Current Project / Current Session.",
             category: "Search Defaults",
           },
           {
-            title: `Search all projects by default: [${onOff(s.searchAllProjectsByDefault)}]`,
-            value: "toggle-all-projects",
-            description: "When ON, searches every workspace unless restricted.",
+            title: `Replace native TUI search (<leader>f / ctrl+x f, super+f, <leader>l): [${onOff(s.replaceNativeShortcut)}]`,
+            value: "toggle-shortcut",
+            description: "When ON, native TUI find/session shortcuts open FTS5 search directly.",
             category: "Search Defaults",
           },
           {
@@ -257,7 +279,7 @@ export default Plugin.define({
           {
             title: `Index tool calls & outputs: [${onOff(s.includeTools)}]`,
             value: "toggle-tools",
-            description: "Requires index rebuild when toggled.",
+            description: "Includes commands, filenames, outputs, synthetic shell results (requires rebuild).",
             category: "Indexing Scope",
           },
           {
@@ -275,7 +297,7 @@ export default Plugin.define({
           {
             title: `Auto incremental sync before search: [${onOff(s.autoSync)}]`,
             value: "toggle-autosync",
-            description: "Keeps index up to date automatically (<2 ms idle).",
+            description: "Keeps index up to date automatically.",
             category: "Indexing Scope",
           },
           {
@@ -291,7 +313,7 @@ export default Plugin.define({
             category: "Maintenance",
           },
           {
-            title: "Open History Search (/history)",
+            title: "Open Search now",
             value: "search",
             category: "Maintenance",
           },
@@ -322,12 +344,16 @@ export default Plugin.define({
       };
 
       const patch: Partial<HistoryFtsSettings> = {};
-      if (choice === "toggle-tools") patch.includeTools = !s.includeTools;
+      if (choice === "cycle-scope") {
+        const next = cycle(SCOPES, s.defaultScope ?? "all");
+        patch.defaultScope = next;
+        patch.searchAllProjectsByDefault = next === "all";
+      } else if (choice === "toggle-shortcut") {
+        patch.replaceNativeShortcut = !s.replaceNativeShortcut;
+        cachedReplaceShortcut = patch.replaceNativeShortcut;
+      } else if (choice === "toggle-tools") patch.includeTools = !s.includeTools;
       else if (choice === "toggle-reasoning") patch.includeReasoning = !s.includeReasoning;
-      else if (choice === "toggle-all-projects")
-        patch.searchAllProjectsByDefault = !s.searchAllProjectsByDefault;
       else if (choice === "toggle-autosync") patch.autoSync = !s.autoSync;
-      else if (choice === "toggle-shortcut") patch.replaceNativeShortcut = !s.replaceNativeShortcut;
       else if (choice === "cycle-limit") patch.defaultLimit = cycle([15, 30, 50, 100], s.defaultLimit);
       else if (choice === "cycle-snippet")
         patch.snippetChars = cycle([100, 160, 240, 320], s.snippetChars);
@@ -359,25 +385,34 @@ export default Plugin.define({
       if (s) cachedReplaceShortcut = s.replaceNativeShortcut;
     });
 
+    // High-priority global layer intercepts native TUI `<leader>f` (ctrl+x f), `super+f`, `/find`, and `<leader>l`.
     context.keymap.layer(() => ({
       mode: "global",
-      priority: 100,
+      priority: 1000,
       commands: [
         {
-          id: "history-fts.search",
-          title: "History Search (FTS5)",
-          description: "Instant substring search across all past OpenCode conversations",
-          group: "History",
-          bind: cachedReplaceShortcut ? "<leader>l" : false,
+          id: "history-fts.find",
+          title: "Find across sessions (FTS5)",
+          description: "Replaces native <leader>f (ctrl+x f) / /find with instant FTS5 search across all sessions",
+          group: "Session",
+          bind: cachedReplaceShortcut ? "<leader>f,super+f" : false,
           palette: true,
-          slash: { name: "history", aliases: ["hist", "hsearch"], arguments: true },
+          slash: { name: "find", aliases: ["history", "hsearch"], arguments: true },
           run: (input?: string) => void openSearch(input ?? ""),
+        },
+        {
+          id: "history-fts.sessions",
+          title: "Search all sessions (FTS5)",
+          description: "Replaces native <leader>l (ctrl+x l) with instant full-text session search",
+          group: "Session",
+          bind: cachedReplaceShortcut ? "<leader>l" : false,
+          run: () => void openSearch(""),
         },
         {
           id: "history-fts.settings",
           title: "History Search Settings",
-          description: "Configure FTS5 indexing scope, limits, and rebuild index",
-          group: "History",
+          description: "Configure default scope, shortcut replacement, indexing scope, and rebuild index",
+          group: "Session",
           palette: true,
           slash: { name: "history-settings", aliases: ["hsettings"] },
           run: () => void openSettings(),

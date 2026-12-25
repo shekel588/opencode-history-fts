@@ -22,6 +22,7 @@ export const HistoryFtsRpc = Rpc.define({
           terms: { type: "array", items: { type: "string" } },
           filePath: { type: "string" },
           searchAllProjects: { type: "boolean" },
+          sessionId: { type: "string" },
           role: { type: "string", enum: ["user", "assistant"] },
           partTypes: {
             type: "array",
@@ -57,6 +58,7 @@ export const HistoryFtsRpc = Rpc.define({
             properties: {
               includeReasoning: { type: "boolean" },
               includeTools: { type: "boolean" },
+              defaultScope: { type: "string", enum: ["all", "project", "session"] },
               searchAllProjectsByDefault: { type: "boolean" },
               defaultLimit: { type: "integer", minimum: 5, maximum: 200 },
               snippetChars: { type: "integer", minimum: 60, maximum: 600 },

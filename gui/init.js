@@ -29,8 +29,9 @@ const STRINGS = {
     cmdSettingsDesc: "Configure FTS5 index options and rebuild the search database",
     searchPlaceholder: "Type any word, substring, Cyrillic text, URL, or error…",
     searchBtn: "Search",
-    scopeAll: "All projects",
-    scopeCurrent: "Current project",
+    scopeAll: "All sessions",
+    scopeProject: "Current project",
+    scopeSession: "Current session",
     roleAll: "All roles",
     roleUser: "User only",
     roleAssistant: "Assistant only",
@@ -55,8 +56,8 @@ const STRINGS = {
     maxPartDesc: "Truncate huge tool outputs above this limit to keep FTS5 fast (triggers rebuild)",
     autoSyncTitle: "Auto incremental sync",
     autoSyncDesc: "Automatically sync new messages before each search (<2 ms when idle)",
-    allProjectsTitle: "Search all projects by default",
-    allProjectsDesc: "Search across every workspace on this machine instead of only the active project",
+    defaultScopeTitle: "Default search scope",
+    defaultScopeDesc: "Search all sessions everywhere by default, or restrict to current project / session",
     limitTitle: "Default result limit",
     limitDesc: "Maximum matches returned per query",
     snippetTitle: "Snippet length",
@@ -87,8 +88,9 @@ const STRINGS = {
     cmdSettingsDesc: "Настройка FTS5-индекса, области поиска и пересборка индекса",
     searchPlaceholder: "Любое слово, часть слова, URL, код или ошибка…",
     searchBtn: "Найти",
-    scopeAll: "Все проекты",
-    scopeCurrent: "Текущий проект",
+    scopeAll: "Все сессии",
+    scopeProject: "Текущий проект",
+    scopeSession: "Текущая сессия",
     roleAll: "Все роли",
     roleUser: "Только user",
     roleAssistant: "Только assistant",
@@ -113,8 +115,8 @@ const STRINGS = {
     maxPartDesc: "Обрезать гигантские дампы тулов выше лимита ради скорости FTS5 (пересоберёт индекс)",
     autoSyncTitle: "Авто-доиндексация перед поиском",
     autoSyncDesc: "Инкрементально подхватывать новые сообщения (<2 мс в простое)",
-    allProjectsTitle: "Искать по всем проектам по умолчанию",
-    allProjectsDesc: "Искать по всем рабочим папкам машины, а не только по текущему проекту",
+    defaultScopeTitle: "Область поиска по умолчанию",
+    defaultScopeDesc: "По умолчанию искать по ВСЕМ сессиям; можно переключить на текущий проект или сессию",
     limitTitle: "Лимит результатов по умолчанию",
     limitDesc: "Максимум совпадений на один запрос",
     snippetTitle: "Длина сниппета",
@@ -207,7 +209,7 @@ module.exports = plugin.defineWindow((ctx) => {
    *   statsLoading: boolean;
    *   statsError: string | null;
    *   busy: boolean;
-   *   scope: "all" | "current";
+   *   scope: "all" | "project" | "session";
    *   role: "all" | "user" | "assistant";
    *   regex: boolean;
    *   searching: boolean;
@@ -272,7 +274,8 @@ module.exports = plugin.defineWindow((ctx) => {
       const stats = await rpc("stats", {});
       state.stats = stats;
       if (stats?.settings) {
-        state.scope = stats.settings.searchAllProjectsByDefault ? "all" : "current";
+        const ds = stats.settings.defaultScope;
+        state.scope = ds === "project" || ds === "session" ? ds : "all";
       }
     } catch (err) {
       state.statsError = err instanceof Error ? err.message : String(err);
@@ -356,6 +359,10 @@ module.exports = plugin.defineWindow((ctx) => {
         searchAllProjects: state.scope === "all",
         regex: state.regex,
       };
+      if (state.scope === "session") {
+        const routed = Sessions.Routed();
+        if (routed?.id) payload.sessionId = routed.id;
+      }
       if (state.role !== "all") payload.role = state.role;
       const res = await rpc("search", payload);
       if (seq !== searchSeq) return;
@@ -451,10 +458,11 @@ module.exports = plugin.defineWindow((ctx) => {
         value: state.scope,
         options: [
           { value: "all", label: t("scopeAll") },
-          { value: "current", label: t("scopeCurrent") },
+          { value: "project", label: t("scopeProject") },
+          { value: "session", label: t("scopeSession") },
         ],
         onChange: (ev) => {
-          state.scope = ev.value === "current" ? "current" : "all";
+          state.scope = ev.value === "project" ? "project" : ev.value === "session" ? "session" : "all";
           void runSearch();
         },
       }),
@@ -607,7 +615,7 @@ module.exports = plugin.defineWindow((ctx) => {
     at: "sidebar.header",
     order: 10,
     render: (view) => {
-      const show = state.stats?.settings?.showSidebarSearch ?? true;
+      const show = state.stats?.settings?.showSidebarSearch ?? false;
       const ver = `${changed.Version()}:${show ? 1 : 0}`;
       return view.Memo("history-fts-sidebar-slot", ver, () => {
         if (!show) return null;
@@ -635,6 +643,7 @@ module.exports = plugin.defineWindow((ctx) => {
     description: t("panelDesc"),
     icon: "magnifying-glass",
     width: 440,
+    launcher: false,
     onFocus: () => {
       queryEditor.Focus();
     },
@@ -734,7 +743,7 @@ module.exports = plugin.defineWindow((ctx) => {
           },
           ui.switch({
             key: "sw-sidebar",
-            checked: s.showSidebarSearch !== false,
+            checked: s.showSidebarSearch === true,
             disabled: state.busy,
             onChange: (ev) => void applySetting({ showSidebarSearch: !!ev.checked }),
           }),
@@ -810,15 +819,24 @@ module.exports = plugin.defineWindow((ctx) => {
         ui.settingsRow(
           {
             key: "row-allproj",
-            id: "history-fts-allprojects",
-            title: t("allProjectsTitle"),
-            description: t("allProjectsDesc"),
+            id: "history-fts-defaultscope",
+            title: t("defaultScopeTitle"),
+            description: t("defaultScopeDesc"),
           },
-          ui.switch({
-            key: "sw-allproj",
-            checked: !!s.searchAllProjectsByDefault,
+          ui.select({
+            key: "sel-defaultscope",
+            value: s.defaultScope || "all",
             disabled: state.busy,
-            onChange: (ev) => void applySetting({ searchAllProjectsByDefault: !!ev.checked }),
+            options: [
+              { value: "all", label: t("scopeAll") },
+              { value: "project", label: t("scopeProject") },
+              { value: "session", label: t("scopeSession") },
+            ],
+            onChange: (ev) =>
+              void applySetting({
+                defaultScope: ev.value,
+                searchAllProjectsByDefault: ev.value === "all",
+              }),
           }),
         ),
         ui.settingsRow(

@@ -228,6 +228,7 @@ export default Plugin.define({
             },
             includeReasoning: { type: "boolean" },
             includeTools: { type: "boolean" },
+            defaultScope: { type: "string", enum: ["all", "project", "session"] },
             searchAllProjectsByDefault: { type: "boolean" },
             defaultLimit: { type: "integer", minimum: 5, maximum: 200 },
             snippetChars: { type: "integer", minimum: 60, maximum: 600 },

@@ -1,12 +1,15 @@
 export type PartKind = "title" | "text" | "tool" | "reasoning" | "patch";
 export type RoleKind = "user" | "assistant" | "title";
+export type SearchScope = "all" | "project" | "session";
 
 export interface HistoryFtsSettings {
   /** Index assistant reasoning / thinking blocks (can add noise). */
   includeReasoning: boolean;
   /** Index tool calls, arguments, outputs, errors, and file paths. */
   includeTools: boolean;
-  /** Search across all projects/directories when searchAllProjects is not specified. */
+  /** Default search scope: "all" (every session), "project" (current workspace), or "session" (active session). */
+  defaultScope: SearchScope;
+  /** Search across all projects/directories when searchAllProjects is not specified (mirrors defaultScope === "all"). */
   searchAllProjectsByDefault: boolean;
   /** Default max hits returned per search. */
   defaultLimit: number;
@@ -16,22 +19,23 @@ export interface HistoryFtsSettings {
   maxPartChars: number;
   /** Incrementally sync new/updated messages from opencode.db before searching. */
   autoSync: boolean;
-  /** Bind native search shortcuts (Ctrl+Shift+F in Desktop, <leader>l in TUI) to FTS5 search. */
+  /** Intercept built-in search shortcuts (<leader>f / ctrl+x f, super+f, <leader>l in TUI; mod+shift+f in Desktop). */
   replaceNativeShortcut: boolean;
-  /** Show a native search bar button in OpenCode Desktop's sidebar.header slot. */
+  /** Show an optional search bar button in OpenCode Desktop's sidebar.header slot (off by default to avoid duplicating native UI). */
   showSidebarSearch: boolean;
 }
 
 export const DEFAULT_SETTINGS: HistoryFtsSettings = {
   includeReasoning: false,
   includeTools: true,
+  defaultScope: "all",
   searchAllProjectsByDefault: true,
   defaultLimit: 30,
   snippetChars: 160,
   maxPartChars: 8192,
   autoSync: true,
   replaceNativeShortcut: true,
-  showSidebarSearch: true,
+  showSidebarSearch: false,
 };
 
 export interface SearchParams {
@@ -40,6 +44,7 @@ export interface SearchParams {
   filePath?: string;
   searchAllProjects?: boolean;
   projectIds?: string[] | null;
+  sessionId?: string;
   role?: "user" | "assistant";
   partTypes?: PartKind[];
   regex?: boolean;

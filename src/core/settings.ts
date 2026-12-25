@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getSettingsPath } from "./paths.ts";
-import { DEFAULT_SETTINGS, type HistoryFtsSettings } from "./types.ts";
+import { DEFAULT_SETTINGS, type HistoryFtsSettings, type SearchScope } from "./types.ts";
+
+function asScope(val: unknown, fallback: SearchScope): SearchScope {
+  if (val === "all" || val === "project" || val === "session") return val;
+  return fallback;
+}
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
   const n = typeof val === "number" ? val : typeof val === "string" ? Number(val) : NaN;
@@ -21,10 +26,18 @@ export function normalizeSettings(
   base: HistoryFtsSettings = DEFAULT_SETTINGS,
 ): HistoryFtsSettings {
   const r = raw ?? {};
+  const explicitScope = r.defaultScope !== undefined ? asScope(r.defaultScope, base.defaultScope) : undefined;
+  const searchAll =
+    explicitScope !== undefined
+      ? explicitScope === "all"
+      : asBool(r.searchAllProjectsByDefault, base.searchAllProjectsByDefault);
+  const defaultScope: SearchScope =
+    explicitScope ?? (searchAll ? "all" : base.defaultScope === "session" ? "session" : "project");
   return {
     includeReasoning: asBool(r.includeReasoning, base.includeReasoning),
     includeTools: asBool(r.includeTools, base.includeTools),
-    searchAllProjectsByDefault: asBool(r.searchAllProjectsByDefault, base.searchAllProjectsByDefault),
+    defaultScope,
+    searchAllProjectsByDefault: searchAll,
     defaultLimit: clampInt(r.defaultLimit, base.defaultLimit, 5, 200),
     snippetChars: clampInt(r.snippetChars, base.snippetChars, 60, 600),
     maxPartChars: clampInt(r.maxPartChars, base.maxPartChars, 2048, 262144),
