@@ -10,7 +10,7 @@ import {
 } from "./extract.ts";
 import type { HistoryFtsSettings, IndexSyncResult } from "./types.ts";
 
-export const INDEX_SCHEMA_VERSION = 2;
+export const INDEX_SCHEMA_VERSION = 3;
 
 export type SourceSchema = "v2-parts" | "v2-inline" | "v1-legacy" | "missing";
 
@@ -55,6 +55,21 @@ CREATE INDEX IF NOT EXISTS docs_ts_idx ON docs(ts DESC);
 CREATE INDEX IF NOT EXISTS docs_project_ts_idx ON docs(project_id, ts DESC);
 CREATE INDEX IF NOT EXISTS docs_part_type_idx ON docs(part_type, ts DESC);
 CREATE INDEX IF NOT EXISTS docs_message_idx ON docs(message_id);
+
+CREATE TABLE IF NOT EXISTS session_sync (
+  session_id TEXT PRIMARY KEY,
+  meta_sig TEXT NOT NULL,
+  msg_count INTEGER NOT NULL,
+  msg_max_rowid INTEGER NOT NULL,
+  msg_sum_rowid INTEGER NOT NULL,
+  msg_sum_upd INTEGER NOT NULL,
+  msg_sum_bytes INTEGER NOT NULL,
+  part_count INTEGER NOT NULL,
+  part_max_rowid INTEGER NOT NULL,
+  part_sum_rowid INTEGER NOT NULL,
+  part_sum_upd INTEGER NOT NULL,
+  part_sum_bytes INTEGER NOT NULL
+);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
   content,
@@ -121,6 +136,112 @@ export function computeSourceIdentity(
   }
 
   return `${schema}|${resolved}|${fileSig}|${anchor}`;
+}
+
+export interface TableSessionStat {
+  count: number;
+  maxRowId: number;
+  sumRowId: number;
+  sumUpd: number;
+  sumBytes: number;
+}
+
+export interface SessionSyncRow {
+  sessionId: string;
+  metaSig: string;
+  msgCount: number;
+  msgMaxRowId: number;
+  msgSumRowId: number;
+  msgSumUpd: number;
+  msgSumBytes: number;
+  partCount: number;
+  partMaxRowId: number;
+  partSumRowId: number;
+  partSumUpd: number;
+  partSumBytes: number;
+}
+
+export function sessionMetaSig(s: SessionMeta): string {
+  return `${s.projectId}\0${s.directory}\0${s.title}\0${s.timeUpdated}`;
+}
+
+export function collectV2TableStats(
+  src: Database,
+  table: "session_message" | "session_part",
+): Map<string, TableSessionStat> {
+  const map = new Map<string, TableSessionStat>();
+  const rows = src
+    .query(
+      `SELECT session_id,
+              COUNT(*) AS c,
+              COALESCE(MAX(rowid), 0) AS m,
+              COALESCE(SUM(rowid), 0) AS s,
+              COALESCE(SUM(COALESCE(time_updated, time_created, 0)), 0) AS u,
+              COALESCE(SUM(COALESCE(octet_length(data), 0)), 0) AS b
+       FROM ${table}
+       GROUP BY session_id`,
+    )
+    .all() as Array<{
+    session_id: string;
+    c: number;
+    m: number;
+    s: number;
+    u: number;
+    b: number;
+  }>;
+  for (const r of rows) {
+    map.set(r.session_id, {
+      count: r.c,
+      maxRowId: r.m,
+      sumRowId: r.s,
+      sumUpd: r.u,
+      sumBytes: r.b,
+    });
+  }
+  return map;
+}
+
+function tableHasColumn(db: Database, table: string, col: string): boolean {
+  try {
+    const cols = db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    return cols.some((c) => c.name === col);
+  } catch {
+    return false;
+  }
+}
+
+export function computeV1Signature(src: Database): string {
+  const sigFor = (table: string, textCol: string): string => {
+    const exists =
+      src
+        .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .all(table).length > 0;
+    if (!exists) return "absent";
+    const updExpr = tableHasColumn(src, table, "time_updated")
+      ? "COALESCE(time_updated, time_created, 0)"
+      : tableHasColumn(src, table, "time_created")
+        ? "COALESCE(time_created, 0)"
+        : "0";
+    const lenExpr = tableHasColumn(src, table, textCol)
+      ? `COALESCE(octet_length(${textCol}), 0)`
+      : "0";
+    const r = src
+      .query(
+        `SELECT COUNT(*) AS c,
+                COALESCE(MAX(rowid), 0) AS m,
+                COALESCE(SUM(rowid), 0) AS s,
+                COALESCE(SUM(${updExpr}), 0) AS u,
+                COALESCE(SUM(${lenExpr}), 0) AS b
+         FROM ${table}`,
+      )
+      .get() as { c: number; m: number; s: number; u: number; b: number };
+    return `${r.c}:${r.m}:${r.s}:${r.u}:${r.b}`;
+  };
+  return [
+    sigFor("session", "title"),
+    sigFor("message", "data"),
+    sigFor("part", "data"),
+  ].join("|");
 }
 
 function setMeta(db: Database, key: string, value: string): void {
@@ -202,8 +323,31 @@ export function buildStagingIndex(input: {
       src.exec("PRAGMA busy_timeout = 3000;");
     }
 
-    const schema = detectSourceSchemaFromDb(src);
-    const identity = computeSourceIdentity(src, sourceDbPath, schema);
+    if (!src) {
+      throw new Error(`Source database not found at ${sourceDbPath}; existing index preserved.`);
+    }
+
+    // Pin a single consistent WAL read snapshot across schema detection, data extraction, and watermarks.
+    src.exec("BEGIN;");
+    let srcInTx = true;
+    const endSrcTx = () => {
+      if (!srcInTx || !src) return;
+      srcInTx = false;
+      try {
+        src.exec("COMMIT;");
+      } catch {
+        // ignore
+      }
+    };
+
+    try {
+      const schema = detectSourceSchemaFromDb(src);
+      if (schema === "missing") {
+        throw new Error(
+          `Source database schema unavailable or unrecognized at ${sourceDbPath}; existing index preserved.`,
+        );
+      }
+      const identity = computeSourceIdentity(src, sourceDbPath, schema);
 
     setMeta(idx, "schema_version", String(INDEX_SCHEMA_VERSION));
     setMeta(idx, "fingerprint", settingsFingerprint(settings));
@@ -290,6 +434,37 @@ export function buildStagingIndex(input: {
       idx.exec("COMMIT;");
       sessionsScanned = sessions.size;
       sessionCount = sessions.size;
+
+      // Capture exact per-session message/part stats on the same snapshot so incremental sync never misses edits or deletions.
+      const msgStats = collectV2TableStats(src, "session_message");
+      const partStats = schema === "v2-parts" ? collectV2TableStats(src, "session_part") : new Map<string, TableSessionStat>();
+      const putSync = track(idx.prepare(`
+        INSERT INTO session_sync(
+          session_id, meta_sig,
+          msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
+          part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `));
+      idx.exec("BEGIN;");
+      for (const meta of sessions.values()) {
+        const ms = msgStats.get(meta.id);
+        const ps = partStats.get(meta.id);
+        putSync.run(
+          meta.id,
+          sessionMetaSig(meta),
+          ms?.count ?? 0,
+          ms?.maxRowId ?? 0,
+          ms?.sumRowId ?? 0,
+          ms?.sumUpd ?? 0,
+          ms?.sumBytes ?? 0,
+          ps?.count ?? 0,
+          ps?.maxRowId ?? 0,
+          ps?.sumRowId ?? 0,
+          ps?.sumUpd ?? 0,
+          ps?.sumBytes ?? 0,
+        );
+      }
+      idx.exec("COMMIT;");
 
       const BATCH = 2000;
       let cursor = 0;
@@ -480,6 +655,7 @@ export function buildStagingIndex(input: {
     // Track max time_updated on messages and parts too so incremental catches edits without session_v2 touch.
     let maxMsgUpdated = 0;
     let maxPartUpdated = 0;
+    let v1Sig = "";
     if (src && (schema === "v2-parts" || schema === "v2-inline")) {
       try {
         maxMsgUpdated = (
@@ -501,7 +677,11 @@ export function buildStagingIndex(input: {
           maxPartUpdated = 0;
         }
       }
+    } else if (src && schema === "v1-legacy") {
+      v1Sig = computeV1Signature(src);
     }
+
+    endSrcTx();
 
     // Build compact FTS5 trigram index in one bulk pass and restore incremental triggers.
     idx.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild');");
@@ -516,6 +696,7 @@ export function buildStagingIndex(input: {
     setMeta(idx, "last_part_rowid", String(maxPartRowId));
     setMeta(idx, "last_part_count", String(partCount));
     setMeta(idx, "last_part_updated", String(maxPartUpdated));
+    if (v1Sig) setMeta(idx, "v1_sig", v1Sig);
     setMeta(idx, "last_synced_at", String(Date.now()));
     idx.exec("COMMIT;");
 
@@ -532,6 +713,9 @@ export function buildStagingIndex(input: {
       elapsedMs: Math.round(performance.now() - t0),
       totalDocs,
     };
+    } finally {
+      endSrcTx();
+    }
   } catch (err) {
     closeAll();
     for (const suffix of ["", "-wal", "-shm"]) {
@@ -544,5 +728,93 @@ export function buildStagingIndex(input: {
     throw err;
   } finally {
     closeAll();
+  }
+}
+
+/**
+ * Atomic WAL snapshot swap from a completed staging DB onto an existing live DB file
+ * when OS file rename cannot replace an open Windows handle held by another reader.
+ * Drops FTS triggers for bulk copy + single FTS5 rebuild inside one BEGIN IMMEDIATE ... COMMIT
+ * transaction so concurrent WAL readers only ever see old or new complete snapshots.
+ */
+export function publishStagingViaWal(stagingDbPath: string, indexDbPath: string): void {
+  fs.mkdirSync(path.dirname(indexDbPath), { recursive: true });
+  const live = new Database(indexDbPath);
+  try {
+    live.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 10000;
+      PRAGMA temp_store = MEMORY;
+      ${TABLES_DDL}
+      ${TRIGGERS_DDL}
+    `);
+    const escapedPath = stagingDbPath.replace(/'/g, "''");
+    live.exec(`ATTACH DATABASE '${escapedPath}' AS stg;`);
+    try {
+      live.exec("BEGIN IMMEDIATE;");
+      try {
+        live.exec(`
+          DROP TRIGGER IF EXISTS docs_ai;
+          DROP TRIGGER IF EXISTS docs_ad;
+          DROP TRIGGER IF EXISTS docs_au;
+        `);
+        live.exec("DELETE FROM docs;");
+        live.exec(`
+          INSERT INTO docs(
+            id, doc_key, session_id, project_id, directory, session_title,
+            message_id, role, part_type, tool_name, ts, content
+          )
+          SELECT
+            id, doc_key, session_id, project_id, directory, session_title,
+            message_id, role, part_type, tool_name, ts, content
+          FROM stg.docs;
+        `);
+        live.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild');");
+        live.exec(TRIGGERS_DDL);
+        live.exec("DELETE FROM session_sync;");
+        live.exec(`
+          INSERT INTO session_sync(
+            session_id, meta_sig,
+            msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
+            part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
+          )
+          SELECT
+            session_id, meta_sig,
+            msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
+            part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
+          FROM stg.session_sync;
+        `);
+        live.exec("DELETE FROM meta;");
+        live.exec("INSERT INTO meta(key, value) SELECT key, value FROM stg.meta;");
+        live.exec("COMMIT;");
+      } catch (err) {
+        live.exec("ROLLBACK;");
+        throw err;
+      }
+    } finally {
+      try {
+        live.exec("DETACH DATABASE stg;");
+      } catch {
+        // ignore
+      }
+    }
+  } finally {
+    try {
+      live.close(true);
+    } catch {
+      try {
+        live.close(false);
+      } catch {
+        // ignore
+      }
+    }
+    for (const suffix of ["", "-wal", "-shm"]) {
+      try {
+        fs.unlinkSync(`${stagingDbPath}${suffix}`);
+      } catch {
+        // ignore
+      }
+    }
   }
 }

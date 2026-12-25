@@ -13,13 +13,18 @@ import type { RebuildWorkerRequest, RebuildWorkerResponse } from "./rebuild-work
 import { loadSettings, saveSettings } from "./settings.ts";
 import {
   buildStagingIndex,
+  collectV2TableStats,
   computeSourceIdentity,
+  computeV1Signature,
   detectSourceSchemaFromDb,
   INDEX_SCHEMA_VERSION,
+  publishStagingViaWal,
+  sessionMetaSig,
   settingsFingerprint,
   TABLES_DDL,
   TRIGGERS_DDL,
   type SourceSchema,
+  type TableSessionStat,
 } from "./staging.ts";
 import type { HistoryFtsSettings, IndexStats, IndexSyncResult } from "./types.ts";
 
@@ -86,6 +91,7 @@ export class HistoryFtsStore {
   private sourceStatSig: string | null = null;
   private lastSyncedDataVersion: number | null = null;
   private inFlightRebuild: Promise<IndexSyncResult> | null = null;
+  private inFlightRebuildFp: string | null = null;
 
   constructor(options: EngineOptions = {}) {
     this.sourceDbPath = options.sourceDbPath ?? getSourceDbPath();
@@ -205,6 +211,12 @@ export class HistoryFtsStore {
         // Inspect existing lock: clear ONLY if owner PID is demonstrably dead.
         try {
           const raw = fs.readFileSync(lp, "utf8").trim();
+          if (!raw) {
+            const st = fs.statSync(lp);
+            if (Date.now() - st.mtimeMs < 2000) return false;
+            fs.unlinkSync(lp);
+            continue;
+          }
           let ownerPid = NaN;
           if (raw.startsWith("{")) {
             const parsed = JSON.parse(raw) as { pid?: number };
@@ -239,17 +251,11 @@ export class HistoryFtsStore {
   }
 
   /**
-   * Publish a fully-built staging DB onto `indexDbPath` atomically.
-   * Primary path: close our handle and `fs.renameSync`.
-   * Windows fallback (if another connection/process currently holds `indexDbPath` open):
-   * atomic `ATTACH` + single `BEGIN IMMEDIATE ... COMMIT` swap so concurrent WAL readers
-   * never see an empty or partial table.
+   * Close our local handle and try direct OS atomic rename (< 1 ms).
+   * Returns false on Windows EBUSY/EPERM/EACCES when another reader holds `indexDbPath` open.
    */
-  private publishStaging(stagingDbPath: string): void {
+  private tryAtomicRename(stagingDbPath: string): boolean {
     this.closeIndexDb();
-
-    // Try direct OS atomic rename first.
-    let renamed = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         for (const suffix of ["-wal", "-shm"]) {
@@ -260,8 +266,7 @@ export class HistoryFtsStore {
           }
         }
         fs.renameSync(stagingDbPath, this.indexDbPath);
-        renamed = true;
-        break;
+        return true;
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
         if (code !== "EBUSY" && code !== "EPERM" && code !== "EACCES") {
@@ -269,49 +274,15 @@ export class HistoryFtsStore {
         }
       }
     }
+    return false;
+  }
 
-    if (renamed) return;
-
-    // Fallback when another reader holds an open Windows file handle on `indexDbPath`:
-    // copy from staging inside a single WAL write transaction so readers only see old OR new snapshot.
-    const live = this.openIndexDb();
-    const escapedPath = stagingDbPath.replace(/'/g, "''");
-    live.exec(`ATTACH DATABASE '${escapedPath}' AS stg;`);
-    try {
-      live.exec("BEGIN IMMEDIATE;");
-      try {
-        live.exec("DELETE FROM docs;");
-        live.exec(`
-          INSERT INTO docs(
-            id, doc_key, session_id, project_id, directory, session_title,
-            message_id, role, part_type, tool_name, ts, content
-          )
-          SELECT
-            id, doc_key, session_id, project_id, directory, session_title,
-            message_id, role, part_type, tool_name, ts, content
-          FROM stg.docs;
-        `);
-        live.exec("DELETE FROM meta;");
-        live.exec("INSERT INTO meta(key, value) SELECT key, value FROM stg.meta;");
-        live.exec("COMMIT;");
-      } catch (err) {
-        live.exec("ROLLBACK;");
-        throw err;
-      }
-    } finally {
-      try {
-        live.exec("DETACH DATABASE stg;");
-      } catch {
-        // ignore
-      }
-      for (const suffix of ["", "-wal", "-shm"]) {
-        try {
-          fs.unlinkSync(`${stagingDbPath}${suffix}`);
-        } catch {
-          // ignore
-        }
-      }
-    }
+  /**
+   * Publish a fully-built staging DB onto `indexDbPath` atomically (synchronous path for CLI/tests).
+   */
+  private publishStaging(stagingDbPath: string): void {
+    if (this.tryAtomicRename(stagingDbPath)) return;
+    publishStagingViaWal(stagingDbPath, this.indexDbPath);
   }
 
   private assertSourceReadyForRebuild(): void {
@@ -326,6 +297,7 @@ export class HistoryFtsStore {
 
   /** Atomic full rebuild (synchronous — for CLI & unit tests). Never clears live index before staging succeeds. */
   rebuild(): IndexSyncResult {
+    const t0 = performance.now();
     this.assertSourceReadyForRebuild();
     if (!this.acquireLock()) {
       throw new Error("Index rebuild already in progress (busy).");
@@ -338,6 +310,8 @@ export class HistoryFtsStore {
         settings: this.getSettings(),
       });
       this.publishStaging(staging);
+      this.lastSyncedDataVersion = null;
+      res.elapsedMs = Math.round(performance.now() - t0);
       return res;
     } catch (err) {
       for (const suffix of ["", "-wal", "-shm"]) {
@@ -355,24 +329,82 @@ export class HistoryFtsStore {
 
   /**
    * Truly non-blocking atomic full rebuild inside a dedicated Bun Worker thread.
-   * Keeps main-thread event loop lag < 5 ms and leaves the live index 100% readable until atomic publish.
+   * Both staging build AND Windows two-process WAL publish fallback run off the main event loop,
+   * keeping main-thread lag < 25 ms even when another process holds the live index open.
+   * If settings change while a rebuild is already in flight, waits and runs a fresh rebuild for the new settings.
    */
   rebuildAsync(): Promise<IndexSyncResult> {
-    if (this.inFlightRebuild) return this.inFlightRebuild;
+    const settings = this.getSettings();
+    const wantedFp = settingsFingerprint(settings);
+
+    if (this.inFlightRebuild) {
+      if (this.inFlightRebuildFp === wantedFp) {
+        return this.inFlightRebuild;
+      }
+      const prev = this.inFlightRebuild;
+      return prev.catch(() => undefined).then(() => this.rebuildAsync());
+    }
 
     const run = (async (): Promise<IndexSyncResult> => {
+      const t0 = performance.now();
       this.assertSourceReadyForRebuild();
       if (!this.acquireLock()) {
         throw new Error("Index rebuild already in progress (busy).");
       }
       const staging = this.stagingPath();
+      const workerUrl = new URL("./rebuild-worker.ts", import.meta.url).href;
+      const worker = new Worker(workerUrl);
+      let reqId = 0;
+
+      const callWorker = (
+        msg:
+          | Omit<Extract<RebuildWorkerRequest, { action: "build" }>, "id">
+          | Omit<Extract<RebuildWorkerRequest, { action: "publish-wal" }>, "id">,
+      ): Promise<RebuildWorkerResponse> =>
+        new Promise((resolve, reject) => {
+          const id = ++reqId;
+          const onMessage = (event: MessageEvent<RebuildWorkerResponse>) => {
+            if (event.data.id !== id) return;
+            cleanup();
+            if (event.data.ok) resolve(event.data);
+            else reject(new Error(event.data.error));
+          };
+          const onError = (err: ErrorEvent | Error) => {
+            cleanup();
+            reject(err instanceof Error ? err : new Error(String(err.message ?? err)));
+          };
+          const cleanup = () => {
+            worker.removeEventListener("message", onMessage as EventListener);
+            worker.removeEventListener("error", onError as EventListener);
+          };
+          worker.addEventListener("message", onMessage as EventListener);
+          worker.addEventListener("error", onError as EventListener);
+          worker.postMessage({ ...msg, id } as RebuildWorkerRequest);
+        });
+
       try {
-        const result = await this.runRebuildWorker({
+        const buildResp = await callWorker({
+          action: "build",
           sourceDbPath: this.sourceDbPath,
           stagingDbPath: staging,
-          settings: this.getSettings(),
+          settings,
         });
-        this.publishStaging(staging);
+        if (!buildResp.ok || !buildResp.result) {
+          throw new Error("Worker rebuild returned no result.");
+        }
+        const result = buildResp.result;
+
+        // Fast path (< 1 ms): OS atomic rename. If another reader holds the file on Windows,
+        // offload the WAL snapshot swap to the SAME worker thread so the main event loop never stalls!
+        if (!this.tryAtomicRename(staging)) {
+          await callWorker({
+            action: "publish-wal",
+            stagingDbPath: staging,
+            indexDbPath: this.indexDbPath,
+          });
+        }
+        this.lastSyncedDataVersion = null;
+        result.elapsedMs = Math.round(performance.now() - t0);
         return result;
       } catch (err) {
         for (const suffix of ["", "-wal", "-shm"]) {
@@ -384,41 +416,24 @@ export class HistoryFtsStore {
         }
         throw err;
       } finally {
-        this.releaseLock();
-      }
-    })();
-
-    this.inFlightRebuild = run.finally(() => {
-      this.inFlightRebuild = null;
-    });
-    return this.inFlightRebuild;
-  }
-
-  private runRebuildWorker(req: RebuildWorkerRequest): Promise<IndexSyncResult> {
-    return new Promise((resolve, reject) => {
-      const workerUrl = new URL("./rebuild-worker.ts", import.meta.url).href;
-      const worker = new Worker(workerUrl);
-      let settled = false;
-      const done = (fn: () => void) => {
-        if (settled) return;
-        settled = true;
         try {
           worker.terminate();
         } catch {
           // ignore
         }
-        fn();
-      };
-      worker.onmessage = (event: MessageEvent<RebuildWorkerResponse>) => {
-        const msg = event.data;
-        if (msg.ok) done(() => resolve(msg.result));
-        else done(() => reject(new Error(msg.error)));
-      };
-      worker.onerror = (err) => {
-        done(() => reject(err instanceof Error ? err : new Error(String(err.message ?? err))));
-      };
-      worker.postMessage(req);
+        this.releaseLock();
+      }
+    })();
+
+    this.inFlightRebuildFp = wantedFp;
+    const wrapped = run.finally(() => {
+      if (this.inFlightRebuild === wrapped) {
+        this.inFlightRebuild = null;
+        this.inFlightRebuildFp = null;
+      }
     });
+    this.inFlightRebuild = wrapped;
+    return wrapped;
   }
 
   private needsFullRebuild(
@@ -489,25 +504,21 @@ export class HistoryFtsStore {
   }
 
   private v1IsUnchanged(src: Database, idx: Database): boolean {
-    const lastSC = Number(this.getMeta(idx, "last_session_count") ?? "-1");
-    const lastSU = Number(this.getMeta(idx, "last_session_updated") ?? "-1");
-    const lastPC = Number(this.getMeta(idx, "last_part_count") ?? "-1");
-    const lastPR = Number(this.getMeta(idx, "last_part_rowid") ?? "-1");
-    const sAgg = src
-      .query("SELECT COUNT(*) AS c, COALESCE(MAX(time_updated), 0) AS u FROM session")
-      .get() as { c: number; u: number };
-    let pCount = 0;
-    let pRow = 0;
-    const hasPart =
-      src.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'part'").all().length > 0;
-    if (hasPart) {
-      const pAgg = src
-        .query("SELECT COUNT(*) AS c, COALESCE(MAX(rowid), 0) AS r FROM part")
-        .get() as { c: number; r: number };
-      pCount = pAgg.c;
-      pRow = pAgg.r;
+    const dvBefore = this.readDataVersion(src);
+    if (dvBefore !== null && this.lastSyncedDataVersion !== null && dvBefore === this.lastSyncedDataVersion) {
+      return true;
     }
-    return sAgg.c === lastSC && sAgg.u === lastSU && pCount === lastPC && pRow === lastPR;
+    const storedSig = this.getMeta(idx, "v1_sig");
+    if (!storedSig) return false;
+    const currentSig = computeV1Signature(src);
+    if (currentSig === storedSig) {
+      const dvAfter = this.readDataVersion(src);
+      if (dvBefore !== null && dvAfter === dvBefore) {
+        this.lastSyncedDataVersion = dvBefore;
+      }
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -679,8 +690,8 @@ export class HistoryFtsStore {
   ): IndexSyncResult {
     // O(1) SQLite header check: if no other connection wrote to opencode.db since our last sync
     // on this exact open handle, skip all table scans (< 0.2 ms idle).
-    const dv = this.readDataVersion(src);
-    if (dv !== null && this.lastSyncedDataVersion !== null && dv === this.lastSyncedDataVersion) {
+    const dvBefore = this.readDataVersion(src);
+    if (dvBefore !== null && this.lastSyncedDataVersion !== null && dvBefore === this.lastSyncedDataVersion) {
       const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
       return {
         mode: "incremental",
@@ -693,265 +704,327 @@ export class HistoryFtsStore {
     }
 
     const lastSessionUpdated = Number(this.getMeta(idx, "last_session_updated") ?? "0");
-    const lastSessionCount = Number(this.getMeta(idx, "last_session_count") ?? "0");
-    const lastMsgRowId = Number(this.getMeta(idx, "last_msg_rowid") ?? "0");
-    const lastMsgCount = Number(this.getMeta(idx, "last_msg_count") ?? "0");
     const lastMsgUpdated = Number(this.getMeta(idx, "last_msg_updated") ?? "0");
-    const lastPartRowId = Number(this.getMeta(idx, "last_part_rowid") ?? "0");
-    const lastPartCount = Number(this.getMeta(idx, "last_part_count") ?? "0");
     const lastPartUpdated = Number(this.getMeta(idx, "last_part_updated") ?? "0");
 
-    // Fast aggregate probes across all 3 tables.
-    const msgAgg = src
-      .query(
-        "SELECT COALESCE(MAX(rowid), 0) AS m, COUNT(*) AS c, COALESCE(MAX(COALESCE(time_updated, time_created)), 0) AS u FROM session_message",
-      )
-      .get() as { m: number; c: number; u: number };
+    // Pin a single consistent WAL read snapshot on `src` across metadata, per-session aggregates,
+    // and dirty session extraction. Never cache `dvAfter` if a concurrent write lands mid-sync!
+    src.exec("BEGIN;");
+    let srcInTx = true;
+    const endSrcTx = () => {
+      if (!srcInTx) return;
+      srcInTx = false;
+      try {
+        src.exec("COMMIT;");
+      } catch {
+        // ignore
+      }
+    };
 
-    const partAgg =
-      schema === "v2-parts"
-        ? (src
+    try {
+      const sessions = this.loadAllV2Sessions(src);
+      const curSessionCount = sessions.size;
+      let curMaxSessionUpdated = 0;
+      for (const s of sessions.values()) {
+        if (s.timeUpdated > curMaxSessionUpdated) curMaxSessionUpdated = s.timeUpdated;
+      }
+
+      // Per-session exact stats via covering/header-only queries (never reads overflow data pages!).
+      const msgStats = collectV2TableStats(src, "session_message");
+      const partStats =
+        schema === "v2-parts"
+          ? collectV2TableStats(src, "session_part")
+          : new Map<string, TableSessionStat>();
+
+      // Load previous per-session sync watermarks from `session_sync`.
+      const prevSyncRows = idx
+        .query(
+          `SELECT session_id, meta_sig,
+                  msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
+                  part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
+           FROM session_sync`,
+        )
+        .all() as Array<{
+        session_id: string;
+        meta_sig: string;
+        msg_count: number;
+        msg_max_rowid: number;
+        msg_sum_rowid: number;
+        msg_sum_upd: number;
+        msg_sum_bytes: number;
+        part_count: number;
+        part_max_rowid: number;
+        part_sum_rowid: number;
+        part_sum_upd: number;
+        part_sum_bytes: number;
+      }>;
+
+      const prevSync = new Map<string, (typeof prevSyncRows)[number]>();
+      const deletedSessionIds: string[] = [];
+      const dirtySessionIds = new Set<string>();
+
+      for (const row of prevSyncRows) {
+        prevSync.set(row.session_id, row);
+        if (!sessions.has(row.session_id)) {
+          deletedSessionIds.push(row.session_id);
+        }
+      }
+
+      // Diff every live session against its exact stored tuple (meta + raw message stats + raw part stats).
+      // Works identically whether rows were added, deleted, swapped across sessions, edited below global
+      // watermark, or excluded (e.g. reasoning) — touching ONLY sessions that actually changed!
+      for (const meta of sessions.values()) {
+        const prev = prevSync.get(meta.id);
+        const ms = msgStats.get(meta.id);
+        const ps = partStats.get(meta.id);
+        const mCount = ms?.count ?? 0;
+        const mMax = ms?.maxRowId ?? 0;
+        const mSumR = ms?.sumRowId ?? 0;
+        const mSumU = ms?.sumUpd ?? 0;
+        const mSumB = ms?.sumBytes ?? 0;
+        const pCount = ps?.count ?? 0;
+        const pMax = ps?.maxRowId ?? 0;
+        const pSumR = ps?.sumRowId ?? 0;
+        const pSumU = ps?.sumUpd ?? 0;
+        const pSumB = ps?.sumBytes ?? 0;
+        const sig = sessionMetaSig(meta);
+
+        if (
+          !prev ||
+          prev.meta_sig !== sig ||
+          prev.msg_count !== mCount ||
+          prev.msg_max_rowid !== mMax ||
+          prev.msg_sum_rowid !== mSumR ||
+          prev.msg_sum_upd !== mSumU ||
+          prev.msg_sum_bytes !== mSumB ||
+          prev.part_count !== pCount ||
+          prev.part_max_rowid !== pMax ||
+          prev.part_sum_rowid !== pSumR ||
+          prev.part_sum_upd !== pSumU ||
+          prev.part_sum_bytes !== pSumB
+        ) {
+          dirtySessionIds.add(meta.id);
+        }
+      }
+
+      // Edge-case guard: if SQLite `data_version` changed yet NO session's counts/rowids/timestamps/byte-lengths
+      // changed (e.g., an in-place same-byte-length overwrite at the exact same timestamp!), inspect sessions at the
+      // boundary timestamp so we never miss same-length same-timestamp edits.
+      if (deletedSessionIds.length === 0 && dirtySessionIds.size === 0) {
+        for (const meta of sessions.values()) {
+          if (lastSessionUpdated > 0 && meta.timeUpdated >= lastSessionUpdated) {
+            dirtySessionIds.add(meta.id);
+          }
+        }
+        if (lastMsgUpdated > 0) {
+          const rows = src
             .query(
-              "SELECT COALESCE(MAX(rowid), 0) AS m, COUNT(*) AS c, COALESCE(MAX(COALESCE(time_updated, time_created)), 0) AS u FROM session_part",
+              `SELECT DISTINCT session_id FROM session_message
+               WHERE COALESCE(time_updated, time_created) >= ?`,
             )
-            .get() as { m: number; c: number; u: number })
-        : { m: 0, c: 0, u: 0 };
-
-    const sessions = this.loadAllV2Sessions(src);
-    const curSessionCount = sessions.size;
-    let curMaxSessionUpdated = 0;
-    for (const s of sessions.values()) {
-      if (s.timeUpdated > curMaxSessionUpdated) curMaxSessionUpdated = s.timeUpdated;
-    }
-
-    // Collect deleted sessions and sessions with changed title/directory/project_id.
-    const indexedSessions = idx
-      .query(
-        `SELECT session_id, session_title, directory, project_id
-         FROM docs
-         GROUP BY session_id`,
-      )
-      .all() as Array<{
-      session_id: string;
-      session_title: string;
-      directory: string;
-      project_id: string;
-    }>;
-
-    const deletedSessionIds: string[] = [];
-    const dirtySessionIds = new Set<string>();
-    const indexedSessionSet = new Set<string>();
-
-    for (const row of indexedSessions) {
-      indexedSessionSet.add(row.session_id);
-      const live = sessions.get(row.session_id);
-      if (!live) {
-        deletedSessionIds.push(row.session_id);
-      } else if (
-        live.title !== row.session_title ||
-        live.directory !== row.directory ||
-        live.projectId !== row.project_id
-      ) {
-        dirtySessionIds.add(row.session_id);
-      }
-    }
-
-    // New sessions (or sessions whose time_updated >= lastSessionUpdated, covering same-timestamp edits).
-    for (const s of sessions.values()) {
-      if (!indexedSessionSet.has(s.id) || (lastSessionUpdated > 0 && s.timeUpdated >= lastSessionUpdated)) {
-        dirtySessionIds.add(s.id);
-      }
-    }
-
-    // Sessions with inserted or edited session_message rows (even if session_v2.time_updated was NOT bumped).
-    if (msgAgg.m > lastMsgRowId || (lastMsgUpdated > 0 && msgAgg.u >= lastMsgUpdated)) {
-      const rows = src
-        .query(
-          `SELECT DISTINCT session_id FROM session_message
-           WHERE rowid > ? OR COALESCE(time_updated, time_created) >= ?`,
-        )
-        .all(lastMsgRowId, lastMsgUpdated > 0 ? lastMsgUpdated : Number.MAX_SAFE_INTEGER) as Array<{
-        session_id: string;
-      }>;
-      for (const r of rows) {
-        if (sessions.has(r.session_id)) dirtySessionIds.add(r.session_id);
-      }
-    }
-
-    // Sessions with inserted or edited session_part rows (even if session_v2.time_updated was NOT bumped).
-    if (
-      schema === "v2-parts" &&
-      (partAgg.m > lastPartRowId || (lastPartUpdated > 0 && partAgg.u >= lastPartUpdated))
-    ) {
-      const rows = src
-        .query(
-          `SELECT DISTINCT session_id FROM session_part
-           WHERE rowid > ? OR COALESCE(time_updated, time_created) >= ?`,
-        )
-        .all(lastPartRowId, lastPartUpdated > 0 ? lastPartUpdated : Number.MAX_SAFE_INTEGER) as Array<{
-        session_id: string;
-      }>;
-      for (const r of rows) {
-        if (sessions.has(r.session_id)) dirtySessionIds.add(r.session_id);
-      }
-    }
-
-    // Message deletion without timestamp change: find any indexed message_id missing from source.
-    if (msgAgg.c !== lastMsgCount) {
-      const liveMsgs = new Set(
-        (src.query("SELECT id FROM session_message").all() as Array<{ id: string }>).map((r) => r.id),
-      );
-      const idxMsgs = idx
-        .query("SELECT DISTINCT session_id, message_id FROM docs WHERE message_id != ''")
-        .all() as Array<{ session_id: string; message_id: string }>;
-      for (const r of idxMsgs) {
-        if (sessions.has(r.session_id) && !liveMsgs.has(r.message_id)) {
-          dirtySessionIds.add(r.session_id);
+            .all(lastMsgUpdated) as Array<{ session_id: string }>;
+          for (const r of rows) {
+            if (sessions.has(r.session_id)) dirtySessionIds.add(r.session_id);
+          }
+        }
+        if (schema === "v2-parts" && lastPartUpdated > 0) {
+          const rows = src
+            .query(
+              `SELECT DISTINCT session_id FROM session_part
+               WHERE COALESCE(time_updated, time_created) >= ?`,
+            )
+            .all(lastPartUpdated) as Array<{ session_id: string }>;
+          for (const r of rows) {
+            if (sessions.has(r.session_id)) dirtySessionIds.add(r.session_id);
+          }
         }
       }
-    }
 
-    // Part deletion without timestamp change: compare indexed part counts per session against source.
-    if (schema === "v2-parts" && partAgg.c !== lastPartCount) {
-      const livePartCounts = new Map<string, number>();
-      for (const r of src
-        .query("SELECT session_id, COUNT(*) AS c FROM session_part GROUP BY session_id")
-        .all() as Array<{ session_id: string; c: number }>) {
-        livePartCounts.set(r.session_id, r.c);
+      if (deletedSessionIds.length === 0 && dirtySessionIds.size === 0) {
+        endSrcTx();
+        const dvAfter = this.readDataVersion(src);
+        this.lastSyncedDataVersion = dvBefore !== null && dvAfter === dvBefore ? dvBefore : null;
+        const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
+        return {
+          mode: "incremental",
+          sessionsScanned: 0,
+          docsUpserted: 0,
+          docsDeleted: 0,
+          elapsedMs: Math.round(performance.now() - t0),
+          totalDocs,
+        };
       }
-      const idxPartCounts = new Map<string, number>();
-      for (const r of idx
-        .query("SELECT session_id, COUNT(*) AS c FROM docs WHERE doc_key LIKE 'part:%' GROUP BY session_id")
-        .all() as Array<{ session_id: string; c: number }>) {
-        idxPartCounts.set(r.session_id, r.c);
+
+      let curMaxMsgRowId = 0;
+      let curMsgCount = 0;
+      for (const ms of msgStats.values()) {
+        curMsgCount += ms.count;
+        if (ms.maxRowId > curMaxMsgRowId) curMaxMsgRowId = ms.maxRowId;
       }
-      for (const sid of sessions.keys()) {
-        if ((livePartCounts.get(sid) ?? 0) !== (idxPartCounts.get(sid) ?? 0)) {
-          dirtySessionIds.add(sid);
+      let curMaxPartRowId = 0;
+      let curPartCount = 0;
+      for (const ps of partStats.values()) {
+        curPartCount += ps.count;
+        if (ps.maxRowId > curMaxPartRowId) curMaxPartRowId = ps.maxRowId;
+      }
+      const curMaxMsgUpdated = (
+        src
+          .query("SELECT COALESCE(MAX(COALESCE(time_updated, time_created)), 0) AS u FROM session_message")
+          .get() as { u: number }
+      ).u;
+      const curMaxPartUpdated =
+        schema === "v2-parts"
+          ? (
+              src
+                .query("SELECT COALESCE(MAX(COALESCE(time_updated, time_created)), 0) AS u FROM session_part")
+                .get() as { u: number }
+            ).u
+          : 0;
+
+      const upsertStmt = idx.prepare(`
+        INSERT INTO docs(
+          doc_key, session_id, project_id, directory, session_title,
+          message_id, role, part_type, tool_name, ts, content
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(doc_key) DO UPDATE SET
+          project_id = excluded.project_id,
+          directory = excluded.directory,
+          session_title = excluded.session_title,
+          message_id = excluded.message_id,
+          role = excluded.role,
+          part_type = excluded.part_type,
+          tool_name = excluded.tool_name,
+          ts = excluded.ts,
+          content = excluded.content
+        WHERE docs.project_id != excluded.project_id
+           OR docs.directory != excluded.directory
+           OR docs.session_title != excluded.session_title
+           OR docs.role != excluded.role
+           OR docs.part_type != excluded.part_type
+           OR docs.tool_name != excluded.tool_name
+           OR docs.ts != excluded.ts
+           OR docs.content != excluded.content
+      `);
+      const deleteSessionStmt = idx.prepare("DELETE FROM docs WHERE session_id = ?");
+      const deleteSessionSyncStmt = idx.prepare("DELETE FROM session_sync WHERE session_id = ?");
+      const upsertSessionSyncStmt = idx.prepare(`
+        INSERT INTO session_sync(
+          session_id, meta_sig,
+          msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
+          part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+          meta_sig = excluded.meta_sig,
+          msg_count = excluded.msg_count,
+          msg_max_rowid = excluded.msg_max_rowid,
+          msg_sum_rowid = excluded.msg_sum_rowid,
+          msg_sum_upd = excluded.msg_sum_upd,
+          msg_sum_bytes = excluded.msg_sum_bytes,
+          part_count = excluded.part_count,
+          part_max_rowid = excluded.part_max_rowid,
+          part_sum_rowid = excluded.part_sum_rowid,
+          part_sum_upd = excluded.part_sum_upd,
+          part_sum_bytes = excluded.part_sum_bytes
+      `);
+      const deleteDocKeyStmt = idx.prepare("DELETE FROM docs WHERE doc_key = ?");
+      const existingKeysStmt = idx.prepare("SELECT doc_key FROM docs WHERE session_id = ?");
+
+      let docsUpserted = 0;
+      let docsDeleted = 0;
+
+      idx.exec("BEGIN IMMEDIATE;");
+      try {
+        // 1. Prune completely deleted sessions.
+        for (const sid of deletedSessionIds) {
+          docsDeleted += deleteSessionStmt.run(sid).changes;
+          deleteSessionSyncStmt.run(sid);
         }
-      }
-    }
 
-    // Fast path: nothing deleted and nothing dirty.
-    if (
-      deletedSessionIds.length === 0 &&
-      dirtySessionIds.size === 0 &&
-      curSessionCount === lastSessionCount &&
-      msgAgg.m === lastMsgRowId &&
-      msgAgg.c === lastMsgCount &&
-      partAgg.m === lastPartRowId &&
-      partAgg.c === lastPartCount
-    ) {
-      this.lastSyncedDataVersion = dv;
+        // 2. Reconcile each dirty session atomically from the pinned `src` snapshot.
+        for (const sid of dirtySessionIds) {
+          const meta = sessions.get(sid);
+          if (!meta) continue;
+          const freshDocs = this.extractAllDocsForSession(src, meta, settings, schema);
+          const freshKeys = new Set(freshDocs.map((d) => d.docKey));
+          const existingRows = existingKeysStmt.all(sid) as Array<{ doc_key: string }>;
+
+          for (const ex of existingRows) {
+            if (!freshKeys.has(ex.doc_key)) {
+              docsDeleted += deleteDocKeyStmt.run(ex.doc_key).changes;
+            }
+          }
+          for (const d of freshDocs) {
+            docsUpserted += upsertStmt.run(
+              d.docKey,
+              d.sessionId,
+              d.projectId,
+              d.directory,
+              d.sessionTitle,
+              d.messageId,
+              d.role,
+              d.partType,
+              d.toolName,
+              d.ts,
+              d.content,
+            ).changes;
+          }
+          const ms = msgStats.get(sid);
+          const ps = partStats.get(sid);
+          upsertSessionSyncStmt.run(
+            sid,
+            sessionMetaSig(meta),
+            ms?.count ?? 0,
+            ms?.maxRowId ?? 0,
+            ms?.sumRowId ?? 0,
+            ms?.sumUpd ?? 0,
+            ms?.sumBytes ?? 0,
+            ps?.count ?? 0,
+            ps?.maxRowId ?? 0,
+            ps?.sumRowId ?? 0,
+            ps?.sumUpd ?? 0,
+            ps?.sumBytes ?? 0,
+          );
+        }
+
+        this.setMeta(idx, "last_session_updated", String(curMaxSessionUpdated));
+        this.setMeta(idx, "last_session_count", String(curSessionCount));
+        this.setMeta(idx, "last_msg_rowid", String(curMaxMsgRowId));
+        this.setMeta(idx, "last_msg_count", String(curMsgCount));
+        this.setMeta(idx, "last_msg_updated", String(curMaxMsgUpdated));
+        this.setMeta(idx, "last_part_rowid", String(curMaxPartRowId));
+        this.setMeta(idx, "last_part_count", String(curPartCount));
+        this.setMeta(idx, "last_part_updated", String(curMaxPartUpdated));
+        this.setMeta(idx, "last_synced_at", String(Date.now()));
+        idx.exec("COMMIT;");
+      } catch (err) {
+        idx.exec("ROLLBACK;");
+        throw err;
+      } finally {
+        upsertStmt.finalize();
+        deleteSessionStmt.finalize();
+        deleteSessionSyncStmt.finalize();
+        upsertSessionSyncStmt.finalize();
+        deleteDocKeyStmt.finalize();
+        existingKeysStmt.finalize();
+      }
+
+      endSrcTx();
+      // Only mark `dvBefore` as synced if NO concurrent write committed to `opencode.db` during this sync!
+      const dvAfter = this.readDataVersion(src);
+      this.lastSyncedDataVersion = dvBefore !== null && dvAfter === dvBefore ? dvBefore : null;
+
       const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
       return {
         mode: "incremental",
-        sessionsScanned: 0,
-        docsUpserted: 0,
-        docsDeleted: 0,
+        sessionsScanned: dirtySessionIds.size + deletedSessionIds.length,
+        docsUpserted,
+        docsDeleted,
         elapsedMs: Math.round(performance.now() - t0),
         totalDocs,
       };
-    }
-
-    const upsertStmt = idx.prepare(`
-      INSERT INTO docs(
-        doc_key, session_id, project_id, directory, session_title,
-        message_id, role, part_type, tool_name, ts, content
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(doc_key) DO UPDATE SET
-        project_id = excluded.project_id,
-        directory = excluded.directory,
-        session_title = excluded.session_title,
-        message_id = excluded.message_id,
-        role = excluded.role,
-        part_type = excluded.part_type,
-        tool_name = excluded.tool_name,
-        ts = excluded.ts,
-        content = excluded.content
-      WHERE docs.project_id != excluded.project_id
-         OR docs.directory != excluded.directory
-         OR docs.session_title != excluded.session_title
-         OR docs.role != excluded.role
-         OR docs.part_type != excluded.part_type
-         OR docs.tool_name != excluded.tool_name
-         OR docs.ts != excluded.ts
-         OR docs.content != excluded.content
-    `);
-    const deleteSessionStmt = idx.prepare("DELETE FROM docs WHERE session_id = ?");
-    const deleteDocKeyStmt = idx.prepare("DELETE FROM docs WHERE doc_key = ?");
-    const existingKeysStmt = idx.prepare("SELECT doc_key FROM docs WHERE session_id = ?");
-
-    let docsUpserted = 0;
-    let docsDeleted = 0;
-
-    idx.exec("BEGIN IMMEDIATE;");
-    try {
-      // 1. Prune completely deleted sessions.
-      for (const sid of deletedSessionIds) {
-        docsDeleted += deleteSessionStmt.run(sid).changes;
-      }
-
-      // 2. Reconcile each dirty session atomically (exact diff: delete vanished keys, upsert changed keys).
-      for (const sid of dirtySessionIds) {
-        const meta = sessions.get(sid);
-        if (!meta) continue;
-        const freshDocs = this.extractAllDocsForSession(src, meta, settings, schema);
-        const freshKeys = new Set(freshDocs.map((d) => d.docKey));
-        const existingRows = existingKeysStmt.all(sid) as Array<{ doc_key: string }>;
-
-        for (const ex of existingRows) {
-          if (!freshKeys.has(ex.doc_key)) {
-            docsDeleted += deleteDocKeyStmt.run(ex.doc_key).changes;
-          }
-        }
-        for (const d of freshDocs) {
-          docsUpserted += upsertStmt.run(
-            d.docKey,
-            d.sessionId,
-            d.projectId,
-            d.directory,
-            d.sessionTitle,
-            d.messageId,
-            d.role,
-            d.partType,
-            d.toolName,
-            d.ts,
-            d.content,
-          ).changes;
-        }
-      }
-
-      this.setMeta(idx, "last_session_updated", String(curMaxSessionUpdated));
-      this.setMeta(idx, "last_session_count", String(curSessionCount));
-      this.setMeta(idx, "last_msg_rowid", String(msgAgg.m));
-      this.setMeta(idx, "last_msg_count", String(msgAgg.c));
-      this.setMeta(idx, "last_msg_updated", String(msgAgg.u));
-      this.setMeta(idx, "last_part_rowid", String(partAgg.m));
-      this.setMeta(idx, "last_part_count", String(partAgg.c));
-      this.setMeta(idx, "last_part_updated", String(partAgg.u));
-      this.setMeta(idx, "last_synced_at", String(Date.now()));
-      idx.exec("COMMIT;");
-    } catch (err) {
-      idx.exec("ROLLBACK;");
-      throw err;
     } finally {
-      upsertStmt.finalize();
-      deleteSessionStmt.finalize();
-      deleteDocKeyStmt.finalize();
-      existingKeysStmt.finalize();
+      endSrcTx();
     }
-
-    this.lastSyncedDataVersion = this.readDataVersion(src);
-    const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
-    return {
-      mode: "incremental",
-      sessionsScanned: dirtySessionIds.size + deletedSessionIds.length,
-      docsUpserted,
-      docsDeleted,
-      elapsedMs: Math.round(performance.now() - t0),
-      totalDocs,
-    };
   }
 
   getStats(): IndexStats {

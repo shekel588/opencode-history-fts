@@ -342,19 +342,25 @@ describe("HistoryFtsStore & searchHistory", () => {
     store.rebuild();
     expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(1);
 
-    // Measure timer jitter during async worker rebuild + verify live reads stay non-empty
+    // Measure timer jitter during async worker rebuild with a SECOND open reader handle (Windows WAL publish path)
+    const reader = new HistoryFtsStore({ sourceDbPath, indexDbPath, settingsPath });
+    expect(searchHistory(reader, { query: "coupon435" }).hits.length).toBe(1);
+
     let maxLagMs = 0;
     let lastTick = performance.now();
-    const timer = setInterval(() => {
+    const beat = () => {
       const now = performance.now();
       maxLagMs = Math.max(maxLagMs, now - lastTick);
       lastTick = now;
-    }, 10);
+    };
+    const timer = setInterval(beat, 10);
 
     const rebuildPromise = store.rebuildAsync();
-    const liveDuringRebuild = searchHistory(store, { query: "coupon435" });
+    const liveDuringRebuild = searchHistory(reader, { query: "coupon435" });
     const res = await rebuildPromise;
+    beat();
     clearInterval(timer);
+    reader.close();
 
     expect(liveDuringRebuild.hits.length).toBe(1);
     expect(res.mode).toBe("full");
@@ -401,5 +407,49 @@ describe("HistoryFtsStore & searchHistory", () => {
       caseSensitive: true,
     });
     expect(caseFail.hits.length).toBe(0);
+  });
+
+  test("v1.0.2 regressions: below-watermark edits, delete+add same count, excluded parts, filePath partTypes & regex escapes", () => {
+    store.rebuild();
+
+    // 1. Edit older session below max watermark without touching session_v2.time_updated
+    srcDb.run(
+      "UPDATE session_message SET data = ?, time_updated = time_updated + 1 WHERE id = 'msg_leg1'",
+      [JSON.stringify({ content: [{ type: "text", text: "UpdatedBelowWatermark888 abcabc color" }] })],
+    );
+    const s1 = store.syncIncremental();
+    expect(s1.mode).toBe("incremental");
+    expect(s1.sessionsScanned).toBe(1);
+    expect(searchHistory(store, { query: "legacyMarker999" }).hits.length).toBe(0);
+    expect(searchHistory(store, { query: "UpdatedBelowWatermark888" }).hits.length).toBe(1);
+
+    // 2. Delete visible part in ses_v26 leaving excluded reasoning part (raw count drops even when docs match)
+    srcDb.run("DELETE FROM session_part WHERE message_id = 'msg_a1' AND ordinal = 1");
+    const s2 = store.syncIncremental();
+    expect(s2.mode).toBe("incremental");
+    expect(s2.sessionsScanned).toBe(1);
+    expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(0);
+
+    // 3. Simultaneous delete in ses_v26 + insert in ses_legacy (global msg count unchanged)
+    const now = Date.now() + 10000;
+    srcDb.run("DELETE FROM session_message WHERE id = 'msg_u1'");
+    srcDb.run(
+      "INSERT INTO session_message VALUES ('msg_leg2', 'ses_legacy', 'user', 2, ?, ?, ?)",
+      [now, now, JSON.stringify({ text: "CompensatingInsert999" })],
+    );
+    const s3 = store.syncIncremental();
+    expect(s3.mode).toBe("incremental");
+    expect(s3.sessionsScanned).toBe(2);
+    expect(searchHistory(store, { query: "CreditScoreIQ" }).hits.length).toBe(0);
+    expect(searchHistory(store, { query: "CompensatingInsert999" }).hits.length).toBe(1);
+
+    // 4. filePath respects caller partTypes intersection
+    expect(searchHistory(store, { filePath: "check-coupons.ts", partTypes: ["tool"] }).hits.length).toBe(1);
+    expect(searchHistory(store, { filePath: "check-coupons.ts", partTypes: ["patch"] }).hits.length).toBe(0);
+    expect(searchHistory(store, { filePath: "check-coupons.ts", partTypes: ["text"] }).hits.length).toBe(0);
+
+    // 5. Regex named backreference \k<name> and leading-zero optional quantifier {00,1}
+    expect(searchHistory(store, { query: "(?<w>abc)\\k<w>", regex: true }).hits.length).toBe(1);
+    expect(searchHistory(store, { query: "colou{00,1}r", regex: true }).hits.length).toBe(1);
   });
 });

@@ -94,7 +94,7 @@ export default Plugin.define({
           title: `Search · ${scopeTitle(scope)} (FTS5)`,
           description:
             scope === "session" && !curSid
-              ? "No active session is open. Switch scope (Ctrl+A) or open a session first."
+              ? "No active session is open. Open a session first or switch scope after searching."
               : "Instant substring search across titles, messages, and tool calls/outputs.",
           placeholder: "Any substring, Cyrillic, filename, URL, or error...",
         });

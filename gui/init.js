@@ -217,6 +217,7 @@ module.exports = plugin.defineWindow((ctx) => {
   /** @type {{
    *   project: { directory: string; server?: string } | undefined;
    *   routedSessionId: string | null;
+   *   routeKey: string;
    *   stats: any;
    *   statsLoading: boolean;
    *   statsError: string | null;
@@ -228,11 +229,13 @@ module.exports = plugin.defineWindow((ctx) => {
    *   searching: boolean;
    *   searchError: string | null;
    *   result: any;
+   *   resultRouteKey: string;
    *   selected: number;
    * }} */
   const state = {
     project: undefined,
     routedSessionId: null,
+    routeKey: "",
     stats: null,
     statsLoading: false,
     statsError: null,
@@ -244,13 +247,22 @@ module.exports = plugin.defineWindow((ctx) => {
     searching: false,
     searchError: null,
     result: null,
+    resultRouteKey: "",
     selected: 0,
   };
 
   let searchSeq = 0;
+  /** @type {any} */
+  let debounceTimer = null;
+
   function invalidateResults() {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
     searchSeq++;
     state.result = null;
+    state.resultRouteKey = "";
     state.searchError = null;
     state.searching = false;
     state.selected = 0;
@@ -258,13 +270,16 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function trackProject() {
     const s = Sessions.Routed();
-    const prevSid = state.routedSessionId;
+    const prevRouteKey = state.routeKey;
     state.routedSessionId = s?.id || null;
     if (s && s.directory) state.project = { directory: s.directory, server: s.serverId };
     else if (Composer.Active() && Composer.Directory()) {
       state.project = { directory: Composer.Directory(), server: Servers.Current() ?? undefined };
     }
-    if (prevSid !== state.routedSessionId && state.result) {
+    const nextRouteKey = `${state.project?.server || "local"}|${state.project?.directory || ""}|${state.routedSessionId || ""}`;
+    state.routeKey = nextRouteKey;
+    // Always invalidate (including in-flight RPCs!) whenever server, directory, or session changes.
+    if (prevRouteKey && prevRouteKey !== nextRouteKey) {
       invalidateResults();
     }
   }
@@ -421,9 +436,11 @@ module.exports = plugin.defineWindow((ctx) => {
         if (routed?.id) payload.sessionId = routed.id;
       }
       if (state.role !== "all") payload.role = state.role;
+      const reqRouteKey = state.routeKey;
       const res = await rpc("search", payload);
-      if (seq !== searchSeq) return;
+      if (seq !== searchSeq || reqRouteKey !== state.routeKey) return;
       state.result = res;
+      state.resultRouteKey = reqRouteKey;
       state.selected = 0;
     } catch (err) {
       if (seq !== searchSeq) return;
@@ -447,15 +464,12 @@ module.exports = plugin.defineWindow((ctx) => {
     });
   }
 
-  /** @type {any} */
-  let debounceTimer = null;
   queryEditor.Changed.Connect((text) => {
-    if (debounceTimer) clearTimeout(debounceTimer);
     const trimmed = String(text ?? queryEditor.Text() ?? "").trim();
-    // Always invalidate previous results immediately on clear or <2-char edit so stale hits can't linger or be opened.
+    // Always invalidate prior results immediately on ANY edit so stale hits are never displayed or opened while typing/waiting.
+    invalidateResults();
+    changed.Fire();
     if (trimmed.length < 2) {
-      invalidateResults();
-      changed.Fire();
       return;
     }
     debounceTimer = setTimeout(() => {
@@ -464,10 +478,18 @@ module.exports = plugin.defineWindow((ctx) => {
     }, 100);
   });
   queryEditor.Submitted.Connect((text) => {
-    if (debounceTimer) clearTimeout(debounceTimer);
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
     const hits = state.result?.hits || [];
     const currentText = String(text ?? queryEditor.Text() ?? "").trim();
-    if (!state.searching && hits.length > 0 && state.result?.query === currentText) {
+    if (
+      !state.searching &&
+      hits.length > 0 &&
+      state.result?.query === currentText &&
+      state.resultRouteKey === state.routeKey
+    ) {
       openHit(hits[Math.min(state.selected, hits.length - 1)]);
       return;
     }

@@ -5,6 +5,16 @@ All notable changes to `opencode-history-fts` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-26
+
+### Fixed
+- **Windows two-process non-blocking publish**: Moved the WAL snapshot swap fallback (used when another process holds `history-fts.db` open on Windows) into `rebuild-worker.ts` with temporary trigger drop + bulk FTS5 rebuild, reducing main-thread event-loop pauses under two-process 201 MiB load from ~27–29 s to ~12 ms and including full publish time in `elapsedMs`.
+- **Exact per-session delta sync (`session_sync`, schema v3)**: Replaces global row/timestamp watermarks with per-session `(meta_sig, count, max_rowid, sum_rowid, sum_upd, sum_bytes)` via header-only `octet_length(data)` queries — accurately catches edits below global watermark, simultaneous delete+insert across sessions, deletions leaving excluded parts (`reasoning`), and prevents excluded parts from forcing full-history rescans.
+- **WAL snapshot & concurrent-write safety**: Pins `src` to a `BEGIN; ... COMMIT;` read snapshot during sync and only caches `PRAGMA data_version` when `dvAfter === dvBefore`, eliminating missed concurrent inserts.
+- **V1 legacy part edits**: `v1IsUnchanged` now compares full per-table signature (`session`, `message`, `part` counts, rowids, `time_updated`, `octet_length`), catching in-place edits to existing V1 parts.
+- **Rebuild coherence & schema guard**: `buildStagingIndex` rejects sources whose schema disappears mid-build instead of publishing an empty index; parallel `rebuildAsync()` waits and runs a fresh build when settings fingerprint changed mid-flight.
+- **Search, GUI & CLI**: Intersects `filePath` with caller `partTypes`; fixes regex literal anchor for `\k<name>` named backreferences and `{00,1}` leading-zero quantifiers; invalidates GUI results and in-flight RPCs on any input edit or server/directory/session route change; removes unsafe substring matching in CLI `uninstall`, preserves plugin `options` across version upgrades, rejects unknown/malformed CLI flags, and preserves JSONC top/inline comments.
+
 ## [1.0.1] - 2026-12-25
 
 ### Fixed

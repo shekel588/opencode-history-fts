@@ -159,6 +159,11 @@ export function extractGuaranteedLiteral(pattern: string): string | null {
       } else if ((next === "p" || next === "P") && pattern[i + 2] === "{") {
         const close = pattern.indexOf("}", i + 3);
         i = close >= 0 ? close : pattern.length;
+      } else if (next === "k" && pattern[i + 2] === "<") {
+        const close = pattern.indexOf(">", i + 3);
+        i = close >= 0 ? close : pattern.length;
+      } else if (next === "c") {
+        i += 2;
       } else {
         i += 1;
       }
@@ -208,7 +213,7 @@ export function extractGuaranteedLiteral(pattern: string): string | null {
     const isOptional =
       after === "?" ||
       after === "*" ||
-      (after === "{" && /^\{0(?:,|\})/.test(pattern.slice(nextIdx)));
+      (after === "{" && /^\{0+(?:,|\})/.test(pattern.slice(nextIdx)));
 
     if (isOptional) {
       flush();
@@ -364,12 +369,28 @@ function executeQueryOnIndex(
     includeReasoning: params.includeReasoning ?? settings.includeReasoning,
   };
 
-  // Mode 1: File trace (respects explicit role and caseSensitive!)
+  // Mode 1: File trace (respects explicit role, caseSensitive, and intersects explicit partTypes!)
   if (effectiveParams.filePath?.trim()) {
     const needle = effectiveParams.filePath.trim();
+    const allowedFileParts: PartKind[] = ["tool", "patch"];
+    const effectiveFileParts =
+      effectiveParams.partTypes && effectiveParams.partTypes.length > 0
+        ? effectiveParams.partTypes.filter((p) => allowedFileParts.includes(p))
+        : allowedFileParts;
+    if (effectiveFileParts.length === 0) {
+      return {
+        hits: [],
+        totalMatched: 0,
+        elapsedMs: Math.round((performance.now() - t0) * 10) / 10,
+        syncMs,
+        indexedDocs,
+        mode: "filetrace",
+        query: needle,
+      };
+    }
     const traceParams: SearchParams = {
       ...effectiveParams,
-      partTypes: ["tool", "patch"],
+      partTypes: effectiveFileParts,
     };
     const { hits, total } = runSubstringQuery(
       db,

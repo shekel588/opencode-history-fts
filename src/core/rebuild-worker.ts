@@ -1,24 +1,46 @@
-import { buildStagingIndex } from "./staging.ts";
+import { buildStagingIndex, publishStagingViaWal } from "./staging.ts";
 import type { HistoryFtsSettings, IndexSyncResult } from "./types.ts";
 
-export interface RebuildWorkerRequest {
-  sourceDbPath: string;
-  stagingDbPath: string;
-  settings: HistoryFtsSettings;
-}
+export type RebuildWorkerRequest =
+  | {
+      id: number;
+      action: "build";
+      sourceDbPath: string;
+      stagingDbPath: string;
+      settings: HistoryFtsSettings;
+    }
+  | {
+      id: number;
+      action: "publish-wal";
+      stagingDbPath: string;
+      indexDbPath: string;
+    };
 
 export type RebuildWorkerResponse =
-  | { ok: true; result: IndexSyncResult }
-  | { ok: false; error: string };
+  | { id: number; ok: true; result?: IndexSyncResult }
+  | { id: number; ok: false; error: string };
 
 declare const self: Worker;
 
 self.onmessage = (event: MessageEvent<RebuildWorkerRequest>) => {
+  const req = event.data;
   try {
-    const result = buildStagingIndex(event.data);
-    self.postMessage({ ok: true, result } satisfies RebuildWorkerResponse);
+    if (req.action === "build") {
+      const result = buildStagingIndex({
+        sourceDbPath: req.sourceDbPath,
+        stagingDbPath: req.stagingDbPath,
+        settings: req.settings,
+      });
+      self.postMessage({ id: req.id, ok: true, result } satisfies RebuildWorkerResponse);
+    } else if (req.action === "publish-wal") {
+      publishStagingViaWal(req.stagingDbPath, req.indexDbPath);
+      self.postMessage({ id: req.id, ok: true } satisfies RebuildWorkerResponse);
+    } else {
+      throw new Error(`Unknown worker action`);
+    }
   } catch (err) {
     self.postMessage({
+      id: req.id,
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     } satisfies RebuildWorkerResponse);
