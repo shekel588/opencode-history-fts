@@ -69,6 +69,18 @@ function cmdInstall(args: string[]): void {
   const specIdx = args.indexOf("--spec");
   const spec = specIdx >= 0 && args[specIdx + 1] ? args[specIdx + 1] : defaultInstallSpec();
 
+  if (!noIndex) {
+    const store = new HistoryFtsStore();
+    try {
+      const res = store.rebuild();
+      console.log(
+        `Built FTS5 index: ${res.totalDocs.toLocaleString()} docs across ${res.sessionsScanned} sessions in ${res.elapsedMs} ms.`,
+      );
+    } finally {
+      store.close();
+    }
+  }
+
   const configPath = getGlobalOpencodeConfigPath();
   let config: Record<string, unknown> = {};
   if (fs.existsSync(configPath)) {
@@ -93,18 +105,6 @@ function cmdInstall(args: string[]): void {
   console.log(`Installed "${spec}" into ${configPath}`);
   if (!keepLegacy && filtered.length <= list.length) {
     console.log("Removed legacy opencode-history-search-v2 entry.");
-  }
-
-  if (!noIndex) {
-    const store = new HistoryFtsStore();
-    try {
-      const res = store.rebuild();
-      console.log(
-        `Built FTS5 index: ${res.totalDocs.toLocaleString()} docs across ${res.sessionsScanned} sessions in ${res.elapsedMs} ms.`,
-      );
-    } finally {
-      store.close();
-    }
   }
 }
 

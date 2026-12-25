@@ -27,7 +27,7 @@ const INIT_DDL = `
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
-PRAGMA busy_timeout = 5000;
+PRAGMA busy_timeout = 15000;
 
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -239,8 +239,245 @@ export class HistoryFtsStore {
     return res.changes;
   }
 
-  /** Full clean rebuild of the sidecar FTS5 trigram index. Never mutates opencode.db. */
+  private lockPath(): string {
+    return `${this.indexDbPath}.lock`;
+  }
+
+  /** Cross-process lockfile guard so CLI and OpenCode server never collide on SQLITE_BUSY. */
+  private acquireLock(): boolean {
+    const lp = this.lockPath();
+    fs.mkdirSync(path.dirname(lp), { recursive: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = fs.openSync(lp, "wx");
+        fs.writeSync(fd, `${process.pid}\n${Date.now()}\n`);
+        fs.closeSync(fd);
+        return true;
+      } catch {
+        // Clear stale lock older than 120s.
+        try {
+          const stat = fs.statSync(lp);
+          if (Date.now() - stat.mtimeMs > 120_000) {
+            fs.unlinkSync(lp);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        return false;
+      }
+    }
+    return false;
+  }
+
+  private releaseLock(): void {
+    try {
+      fs.unlinkSync(this.lockPath());
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Full clean rebuild of the sidecar FTS5 trigram index (synchronous, for CLI & tests). */
   rebuild(): IndexSyncResult {
+    if (!this.acquireLock()) {
+      const idx = this.openIndexDb();
+      const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
+      return { mode: "full", sessionsScanned: 0, docsUpserted: 0, elapsedMs: 0, totalDocs };
+    }
+    try {
+      return this.rebuildUnlocked();
+    } finally {
+      this.releaseLock();
+    }
+  }
+
+  /**
+   * Non-blocking chunked full rebuild that yields to the event loop between small batches
+   * so OpenCode Server HTTP/RPC requests remain 100% responsive during initial indexing.
+   */
+  async rebuildAsync(): Promise<IndexSyncResult> {
+    if (!this.acquireLock()) {
+      const idx = this.openIndexDb();
+      const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
+      return { mode: "full", sessionsScanned: 0, docsUpserted: 0, elapsedMs: 0, totalDocs };
+    }
+    const yieldLoop = () => new Promise<void>((r) => setTimeout(r, 0));
+    try {
+      const t0 = performance.now();
+      const idx = this.openIndexDb();
+      const src = this.openSourceDb();
+      const settings = this.getSettings();
+      const schema = this.detectSourceSchema(src);
+
+      idx.exec("BEGIN IMMEDIATE;");
+      try {
+        idx.exec("DELETE FROM docs;");
+        idx.exec("DELETE FROM meta;");
+        this.setMeta(idx, "schema_version", String(INDEX_SCHEMA_VERSION));
+        this.setMeta(idx, "fingerprint", settingsFingerprint(settings));
+        idx.exec("COMMIT;");
+      } catch (err) {
+        idx.exec("ROLLBACK;");
+        throw err;
+      }
+
+      if (!src || schema === "missing") {
+        this.setMeta(idx, "last_synced_at", String(Date.now()));
+        return {
+          mode: "full",
+          sessionsScanned: 0,
+          docsUpserted: 0,
+          elapsedMs: Math.round(performance.now() - t0),
+          totalDocs: 0,
+        };
+      }
+      if (schema === "v1-legacy") {
+        return this.rebuildV1(src, idx, settings, t0);
+      }
+
+      const sessions = this.loadAllV2Sessions(src);
+      const upsert = this.makeUpsertStmt(idx);
+      let docsUpserted = 0;
+      let maxSessionUpdated = 0;
+      let maxMsgRowId = 0;
+      let maxPartRowId = 0;
+
+      idx.exec("BEGIN IMMEDIATE;");
+      try {
+        for (const s of sessions.values()) {
+          if (s.timeUpdated > maxSessionUpdated) maxSessionUpdated = s.timeUpdated;
+          if (!s.title.trim()) continue;
+          docsUpserted += this.runUpsert(upsert, {
+            docKey: `title:${s.id}`,
+            sessionId: s.id,
+            projectId: s.projectId,
+            directory: s.directory,
+            sessionTitle: s.title,
+            messageId: "",
+            role: "title",
+            partType: "title",
+            toolName: "",
+            ts: s.timeUpdated || s.timeCreated,
+            content: truncatePart(s.title, settings.maxPartChars),
+          });
+        }
+        idx.exec("COMMIT;");
+      } catch (err) {
+        idx.exec("ROLLBACK;");
+        throw err;
+      }
+      await yieldLoop();
+
+      const BATCH = 500;
+      let cursor = 0;
+      const msgQuery = src.prepare(
+        `SELECT rowid, id, session_id, type, time_created, data
+         FROM session_message
+         WHERE rowid > ? AND type IN ('user', 'assistant', 'shell')
+         ORDER BY rowid ASC
+         LIMIT ?`,
+      );
+      while (true) {
+        const rows = msgQuery.all(cursor, BATCH) as Array<{
+          rowid: number;
+          id: string;
+          session_id: string;
+          type: string;
+          time_created: number;
+          data: string;
+        }>;
+        if (rows.length === 0) break;
+        idx.exec("BEGIN IMMEDIATE;");
+        try {
+          for (const r of rows) {
+            cursor = r.rowid;
+            if (r.rowid > maxMsgRowId) maxMsgRowId = r.rowid;
+            const session = sessions.get(r.session_id);
+            if (!session) continue;
+            for (const d of extractFromSessionMessage(r, session, settings)) {
+              docsUpserted += this.runUpsert(upsert, d);
+            }
+          }
+          idx.exec("COMMIT;");
+        } catch (err) {
+          idx.exec("ROLLBACK;");
+          throw err;
+        }
+        await yieldLoop();
+      }
+
+      const trueMaxMsg = src
+        .query("SELECT COALESCE(MAX(rowid), 0) AS m FROM session_message")
+        .get() as { m: number };
+      maxMsgRowId = Math.max(maxMsgRowId, trueMaxMsg.m);
+
+      if (schema === "v2-parts") {
+        let partCursor = 0;
+        const partQuery = src.prepare(
+          `SELECT rowid, message_id, session_id, ordinal, type, time_created, data
+           FROM session_part
+           WHERE rowid > ?
+           ORDER BY rowid ASC
+           LIMIT ?`,
+        );
+        while (true) {
+          const rows = partQuery.all(partCursor, BATCH) as Array<{
+            rowid: number;
+            message_id: string;
+            session_id: string;
+            ordinal: number;
+            type: string;
+            time_created: number;
+            data: string;
+          }>;
+          if (rows.length === 0) break;
+          idx.exec("BEGIN IMMEDIATE;");
+          try {
+            for (const r of rows) {
+              partCursor = r.rowid;
+              if (r.rowid > maxPartRowId) maxPartRowId = r.rowid;
+              const session = sessions.get(r.session_id);
+              if (!session) continue;
+              const doc = extractFromSessionPart(r, session, settings);
+              if (doc) docsUpserted += this.runUpsert(upsert, doc);
+            }
+            idx.exec("COMMIT;");
+          } catch (err) {
+            idx.exec("ROLLBACK;");
+            throw err;
+          }
+          await yieldLoop();
+        }
+      }
+
+      idx.exec("BEGIN IMMEDIATE;");
+      try {
+        this.setMeta(idx, "source_schema", schema);
+        this.setMeta(idx, "last_session_updated", String(maxSessionUpdated));
+        this.setMeta(idx, "last_msg_rowid", String(maxMsgRowId));
+        this.setMeta(idx, "last_part_rowid", String(maxPartRowId));
+        this.setMeta(idx, "last_synced_at", String(Date.now()));
+        idx.exec("COMMIT;");
+      } catch (err) {
+        idx.exec("ROLLBACK;");
+        throw err;
+      }
+
+      const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
+      return {
+        mode: "full",
+        sessionsScanned: sessions.size,
+        docsUpserted,
+        elapsedMs: Math.round(performance.now() - t0),
+        totalDocs,
+      };
+    } finally {
+      this.releaseLock();
+    }
+  }
+
+  private rebuildUnlocked(): IndexSyncResult {
     const t0 = performance.now();
     const idx = this.openIndexDb();
     const src = this.openSourceDb();
@@ -524,6 +761,30 @@ export class HistoryFtsStore {
     };
   }
 
+  /** Non-blocking incremental sync (falls back to chunked rebuildAsync when needed). */
+  async syncIncrementalAsync(): Promise<IndexSyncResult> {
+    const idx = this.openIndexDb();
+    const src = this.openSourceDb();
+    const settings = this.getSettings();
+    const schema = this.detectSourceSchema(src);
+    if (!src || schema === "missing") {
+      return {
+        mode: "incremental",
+        sessionsScanned: 0,
+        docsUpserted: 0,
+        elapsedMs: 0,
+        totalDocs: (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c,
+      };
+    }
+    const storedFp = this.getMeta(idx, "fingerprint");
+    const storedSchema = this.getMeta(idx, "source_schema");
+    const lastSyncedAt = Number(this.getMeta(idx, "last_synced_at") ?? "0");
+    if (storedFp !== settingsFingerprint(settings) || storedSchema !== schema || lastSyncedAt === 0) {
+      return this.rebuildAsync();
+    }
+    return this.syncIncremental();
+  }
+
   /**
    * Incremental delta sync — typically completes in < 2 ms when idle.
    * Falls back to full rebuild automatically if index is empty, schema changed,
@@ -561,6 +822,31 @@ export class HistoryFtsStore {
       return this.rebuild();
     }
 
+    if (!this.acquireLock()) {
+      const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
+      return {
+        mode: "incremental",
+        sessionsScanned: 0,
+        docsUpserted: 0,
+        elapsedMs: Math.round(performance.now() - t0),
+        totalDocs,
+      };
+    }
+    try {
+      return this.syncIncrementalUnlocked(src, idx, settings, schema, t0);
+    } finally {
+      this.releaseLock();
+    }
+  }
+
+  private syncIncrementalUnlocked(
+    src: Database,
+    idx: Database,
+    settings: HistoryFtsSettings,
+    schema: SourceSchema,
+    t0: number,
+  ): IndexSyncResult {
+
     const lastSessionUpdated = Number(this.getMeta(idx, "last_session_updated") ?? "0");
     const lastMsgRowId = Number(this.getMeta(idx, "last_msg_rowid") ?? "0");
     const lastPartRowId = Number(this.getMeta(idx, "last_part_rowid") ?? "0");
@@ -592,9 +878,9 @@ export class HistoryFtsStore {
       time_updated: number | null;
     }>;
 
-    // Source DB shrank/replaced? Rebuild cleanly.
+    // Source DB shrank/replaced? Rebuild cleanly (lock already held).
     if (curMaxMsg < lastMsgRowId || curMaxPart < lastPartRowId) {
-      return this.rebuild();
+      return this.rebuildUnlocked();
     }
 
     if (

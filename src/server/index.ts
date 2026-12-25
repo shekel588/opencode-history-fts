@@ -63,17 +63,15 @@ export default Plugin.define({
       return inGit ? [locationProjectId] : [locationProjectId, "global"];
     };
 
-    // Warm up the index once per server process without blocking plugin startup.
+    // Warm up the index once per server process without blocking plugin startup or HTTP loop.
     const warmKey = `${store.sourceDbPath}::${store.indexDbPath}`;
     if (!warmedKeys.has(warmKey)) {
       warmedKeys.add(warmKey);
       setTimeout(() => {
-        try {
-          if (store.getSettings().autoSync) store.syncIncremental();
-        } catch {
-          // Will report cleanly on first interactive search.
+        if (store.getSettings().autoSync) {
+          void store.syncIncrementalAsync().catch(() => {});
         }
-      }, 100);
+      }, 250);
     }
 
     await ctx.rpc.register(HistoryFtsRpc, {
@@ -106,9 +104,9 @@ export default Plugin.define({
           const { settings, requiresRebuild } = store.updateSettings(input.patch ?? {});
           const sync =
             input.rebuildNow && requiresRebuild
-              ? store.rebuild()
+              ? await store.rebuildAsync()
               : input.rebuildNow
-                ? store.syncIncremental()
+                ? await store.syncIncrementalAsync()
                 : undefined;
           return { settings, requiresRebuild, sync } as never;
         } catch (err) {
@@ -118,7 +116,7 @@ export default Plugin.define({
       sync: async (raw, call) => {
         try {
           const input = (raw ?? {}) as { full?: boolean };
-          const result = input.full ? store.rebuild() : store.syncIncremental();
+          const result = input.full ? await store.rebuildAsync() : await store.syncIncrementalAsync();
           return result as never;
         } catch (err) {
           return call.error("failed", errMsg(err), { message: errMsg(err) });
@@ -247,13 +245,13 @@ export default Plugin.define({
           };
           const action = args.action ?? "stats";
           if (action === "rebuild") {
-            const r = store.rebuild();
+            const r = await store.rebuildAsync();
             return {
               content: `Rebuilt FTS5 index: ${r.totalDocs.toLocaleString()} docs across ${r.sessionsScanned} sessions in ${r.elapsedMs} ms.`,
             };
           }
           if (action === "sync") {
-            const r = store.syncIncremental();
+            const r = await store.syncIncrementalAsync();
             return {
               content: `Incremental sync (${r.mode}): ${r.docsUpserted} updated, ${r.totalDocs.toLocaleString()} total docs in ${r.elapsedMs} ms.`,
             };
@@ -261,7 +259,7 @@ export default Plugin.define({
           if (action === "update") {
             const { action: _a, ...patch } = args;
             const { settings, requiresRebuild } = store.updateSettings(patch);
-            const rebuilt = requiresRebuild ? store.rebuild() : null;
+            const rebuilt = requiresRebuild ? await store.rebuildAsync() : null;
             return {
               content: [
                 `Updated settings: ${JSON.stringify(settings)}`,
