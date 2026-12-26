@@ -5,6 +5,19 @@ All notable changes to `opencode-history-fts` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.4] - 2026-12-26
+
+> **Upgrade Note (`<= 1.0.2` / `1.0.3` → `1.0.4`):** Close any running `<= 1.0.2` OpenCode instances before or immediately after upgrading so older handles do not attempt incremental writes against the 4-column `session_sync` table. Version `1.0.4` bumps the sync fingerprint format (`v4|...`), automatically rebuilding both `1.0.2` indexes and any `1.0.3` index affected by an interrupted migration.
+
+### Fixed
+- **Non-destructive migration check & v4 format recovery (P1)**: Replaced destructive `ensureSessionSyncSchema(idx)` in `needsFullRebuild` with a pure read-only `hasCurrentSessionSyncSchema(idx)` check and bumped `INDEX_FORMAT_VERSION = 4` (`v4|...` fingerprint). Busy locks or Worker launch errors during migration never drop `session_sync`, and already-stale `1.0.3` indexes self-heal via full rebuild on next sync.
+- **WAL-safe atomic publish & self-healing index recovery (P0/P1)**: `tryAtomicRename` now checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), falls back cleanly to `publishStagingViaWal` whenever `-wal` is non-empty or Windows holds an open handle, and never deletes `-wal`/`-shm` before `renameSync` succeeds. Corrupt `history-fts.db` files (`SQLITE_CORRUPT`/`NOTADB`/`CANTOPEN`) are automatically quarantined to `.corrupt-<ts>` and rebuilt.
+- **ReDoS protection & regex quantifier soundness (P0/P3)**: Added `validateSafeRegex` (256-char pattern cap, quantifier bound check, nested-quantifier & overlapping-alternation backtracking detector, and 2 000 ms execution time budget), guarded GUI regex live-typing debounce, and fixed `extractGuaranteedLiteral` so non-quantifier `{...}` literals containing `|` (e.g. `prefix{abc|ok}tail`) are never skipped past top-level alternation.
+- **Agent tool scope ceiling, prompt-injection framing & settings write guard (P0)**: Capped `history_search` tool scope so agent calls cannot escalate above configured `defaultScope` / `toolMaxScope`, wrapped agent excerpts with untrusted-data framing and control/newline sanitization, and added `allowAgentSettingsWrite: false` (default) policy blocking LLM mutations via `history_settings(action="update")`.
+- **Complete V2 delta signatures & WAL checkpoint friendliness (P1/P2)**: Included `session_message.id`, `session_part.message_id`, and `time_created` alongside `time_updated` in `collectV2TableSignatures` and `sessionMetaSig`, and released the `opencode.db` read snapshot (`endSrcTx()`) immediately before writing to `history-fts.db`.
+- **Lockfile TOCTOU/token hardening, Worker timeouts & SQLite chunking (P1/P2)**: Upgraded `.lock` to `{ pid, token, startedAt }` with atomic `renameSync` stale-claim, token verification on `releaseLock`, 15-min TTL + heartbeat, orphan `.staging-*` cleanup, Worker timeout/`messageerror`/`close` handling, `skippedBusy` reporting, allocation-free `unicodeLen`, and 500-ID `IN (...)` chunking in `runMultiTermQuery`.
+- **Concurrent-safe CLI installer, UNC protection, GUI multi-server stats & TUI compact paths (P1/P2/P3)**: Re-reads `opencode.json`/`opencode.jsonc` *after* index build with optimistic concurrency verification, unifies JSONC `\uXXXX` string decoding (`"plugin\u0073"`, `"pack\u0061ge"`), prefers `{ package, options }` entries during deduplication to preserve inner comments regardless of order, blocks Windows UNC `file://host/share` Net-NTLMv2 leaks, adds atomic writes + 5-file backup rotation + `uninstall --purge`, reloads GUI stats across server switches without stalling, and shortens TUI result directory labels to the leaf folder so titles and snippets remain distinguishable.
+
 ## [1.0.3] - 2026-12-26
 
 ### Fixed

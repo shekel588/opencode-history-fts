@@ -10,16 +10,19 @@ import {
 } from "./extract.ts";
 import { getIndexDbPath, getSourceDbPath } from "./paths.ts";
 import type { RebuildWorkerRequest, RebuildWorkerResponse } from "./rebuild-worker.ts";
-import { loadSettings, saveSettings } from "./settings.ts";
+import { ensureSecureDir, loadSettings, saveSettings, secureChmod } from "./settings.ts";
 import {
   buildStagingIndex,
   collectV2TableSignatures,
   computeSourceIdentity,
   computeV1Signature,
   detectSourceSchemaFromDb,
-  ensureSessionSyncSchema,
+  hasCurrentSessionSyncSchema,
+  INDEX_FORMAT_VERSION,
   INDEX_SCHEMA_VERSION,
+  isCorruptSqliteError,
   publishStagingViaWal,
+  quarantineCorruptDbFiles,
   SESSION_SYNC_UPSERT_SQL,
   sessionMetaSig,
   settingsFingerprint,
@@ -27,15 +30,22 @@ import {
   TRIGGERS_DDL,
   type SourceSchema,
 } from "./staging.ts";
-import type { HistoryFtsSettings, IndexStats, IndexSyncResult } from "./types.ts";
+import {
+  RPC_PROTOCOL_VERSION,
+  type HistoryFtsSettings,
+  type IndexStats,
+  type IndexSyncResult,
+} from "./types.ts";
 
-export { INDEX_SCHEMA_VERSION, type SourceSchema };
+export { INDEX_FORMAT_VERSION, INDEX_SCHEMA_VERSION, type SourceSchema };
 
 export interface EngineOptions {
   sourceDbPath?: string;
   indexDbPath?: string;
   settingsPath?: string;
   pluginOptions?: Record<string, unknown>;
+  lockTtlMs?: number;
+  workerTimeoutMs?: number;
 }
 
 const INIT_DDL = `
@@ -81,11 +91,16 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+const DEFAULT_LOCK_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_WORKER_TIMEOUT_MS = 300_000;
+
 export class HistoryFtsStore {
   readonly sourceDbPath: string;
   readonly indexDbPath: string;
   readonly settingsPath?: string;
   readonly pluginOptions?: Record<string, unknown>;
+  private readonly lockTtlMs: number;
+  private readonly workerTimeoutMs: number;
 
   private indexDb: Database | null = null;
   private sourceDb: Database | null = null;
@@ -93,12 +108,17 @@ export class HistoryFtsStore {
   private lastSyncedDataVersion: number | null = null;
   private inFlightRebuild: Promise<IndexSyncResult> | null = null;
   private inFlightRebuildFp: string | null = null;
+  private lockToken: string | null = null;
+  private recoveringCorrupt = false;
+  private cleanedOrphans = false;
 
   constructor(options: EngineOptions = {}) {
     this.sourceDbPath = options.sourceDbPath ?? getSourceDbPath();
     this.indexDbPath = options.indexDbPath ?? getIndexDbPath();
     this.settingsPath = options.settingsPath;
     this.pluginOptions = options.pluginOptions;
+    this.lockTtlMs = options.lockTtlMs ?? DEFAULT_LOCK_TTL_MS;
+    this.workerTimeoutMs = options.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
   }
 
   getSettings(): HistoryFtsSettings {
@@ -112,13 +132,81 @@ export class HistoryFtsStore {
     return saveSettings(patch, this.pluginOptions, this.settingsPath);
   }
 
+  private cleanupOrphanStagingFiles(): void {
+    try {
+      const dir = path.dirname(this.indexDbPath);
+      if (!fs.existsSync(dir)) return;
+      const prefix = `${path.basename(this.indexDbPath)}.staging-`;
+      for (const entry of fs.readdirSync(dir)) {
+        if (!entry.startsWith(prefix)) continue;
+        const m = entry.slice(prefix.length).match(/^(\d+)-(\d+)-/);
+        if (!m) continue;
+        const ownerPid = Number(m[1]);
+        const createdAt = Number(m[2]);
+        const dead = !isPidAlive(ownerPid);
+        const expiredOther = ownerPid !== process.pid && Date.now() - createdAt > this.lockTtlMs;
+        if (dead || expiredOther) {
+          try {
+            fs.unlinkSync(path.join(dir, entry));
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private openAndVerifyIndexDbFile(): Database {
+    const db = new Database(this.indexDbPath);
+    secureChmod(this.indexDbPath, 0o600);
+    try {
+      db.exec(INIT_DDL);
+      db.query("SELECT value FROM meta LIMIT 1").get();
+      db.query("SELECT COUNT(*) AS c FROM docs").get();
+      return db;
+    } catch (err) {
+      try {
+        db.close(false);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
   openIndexDb(): Database {
     if (this.indexDb) return this.indexDb;
-    fs.mkdirSync(path.dirname(this.indexDbPath), { recursive: true });
-    const db = new Database(this.indexDbPath);
-    db.exec(INIT_DDL);
-    this.indexDb = db;
-    return db;
+    ensureSecureDir(path.dirname(this.indexDbPath));
+    if (!this.cleanedOrphans) {
+      this.cleanedOrphans = true;
+      this.cleanupOrphanStagingFiles();
+    }
+    try {
+      const db = this.openAndVerifyIndexDbFile();
+      this.indexDb = db;
+      return db;
+    } catch (err) {
+      if (!isCorruptSqliteError(err)) throw err;
+      quarantineCorruptDbFiles(this.indexDbPath);
+      const fresh = this.openAndVerifyIndexDbFile();
+      this.indexDb = fresh;
+      if (!this.recoveringCorrupt && !this.lockToken) {
+        this.recoveringCorrupt = true;
+        try {
+          const src = this.openSourceDb();
+          if (src && this.detectSourceSchema(src) !== "missing") {
+            this.rebuild();
+          }
+        } catch {
+          // If busy or source unavailable, keep initialized empty DB so next sync rebuilds cleanly.
+        } finally {
+          this.recoveringCorrupt = false;
+        }
+      }
+      return this.indexDb ?? this.openAndVerifyIndexDbFile();
+    }
   }
 
   closeIndexDb(): void {
@@ -198,39 +286,94 @@ export class HistoryFtsStore {
     return `${this.indexDbPath}.lock`;
   }
 
-  /** Cross-process lockfile with PID liveness check so live long rebuilds are never stolen. */
+  /**
+   * Cross-process lockfile with `{ pid, token, startedAt }`, PID liveness + TTL protection
+   * against Windows PID reuse, and atomic `renameSync` before `unlink` to prevent TOCTOU races.
+   */
   private acquireLock(): boolean {
     const lp = this.lockPath();
-    fs.mkdirSync(path.dirname(lp), { recursive: true });
-    for (let attempt = 0; attempt < 2; attempt++) {
+    ensureSecureDir(path.dirname(lp));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       try {
-        const fd = fs.openSync(lp, "wx");
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
+        const fd = fs.openSync(lp, "wx", 0o600);
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token, startedAt: Date.now() }));
         fs.closeSync(fd);
+        secureChmod(lp, 0o600);
+        this.lockToken = token;
         return true;
       } catch {
-        // Inspect existing lock: clear ONLY if owner PID is demonstrably dead.
+        // Inspect existing lock: clear ONLY if owner PID is dead, lock TTL expired, or file is stale corrupt (>2s).
         try {
-          const raw = fs.readFileSync(lp, "utf8").trim();
+          const rawFull = fs.readFileSync(lp, "utf8");
+          const raw = rawFull.trim();
+          const st = fs.statSync(lp);
+          const now = Date.now();
+          let isStale = false;
+
           if (!raw) {
-            const st = fs.statSync(lp);
-            if (Date.now() - st.mtimeMs < 2000) return false;
-            fs.unlinkSync(lp);
-            continue;
-          }
-          let ownerPid = NaN;
-          if (raw.startsWith("{")) {
-            const parsed = JSON.parse(raw) as { pid?: number };
-            ownerPid = Number(parsed.pid);
+            if (now - st.mtimeMs < 2000) return false;
+            isStale = true;
           } else {
-            ownerPid = Number(raw.split(/\r?\n/)[0]);
+            let ownerPid = NaN;
+            let startedAt = 0;
+            let parseFailed = false;
+            if (raw.startsWith("{")) {
+              try {
+                const parsed = JSON.parse(raw) as { pid?: number; startedAt?: number };
+                ownerPid = Number(parsed.pid);
+                startedAt = Number(parsed.startedAt ?? 0);
+              } catch {
+                parseFailed = true;
+              }
+            } else {
+              ownerPid = Number(raw.split(/\r?\n/)[0]);
+              if (!Number.isFinite(ownerPid)) parseFailed = true;
+            }
+
+            if (parseFailed) {
+              if (now - st.mtimeMs < 2000) return false;
+              isStale = true;
+            } else if (Number.isFinite(ownerPid) && !isPidAlive(ownerPid)) {
+              isStale = true;
+            } else {
+              const lastActive = Math.max(st.mtimeMs, Number.isFinite(startedAt) ? startedAt : 0);
+              if (lastActive > 0 && now - lastActive > this.lockTtlMs) {
+                isStale = true;
+              }
+            }
           }
-          if (Number.isFinite(ownerPid) && !isPidAlive(ownerPid)) {
-            fs.unlinkSync(lp);
-            continue;
+
+          if (isStale) {
+            const claimPath = `${lp}.stale-${token}`;
+            try {
+              fs.renameSync(lp, claimPath);
+              // Guard against a narrow race where another contender replaced `lp` right before our rename.
+              let verifiedSame = true;
+              try {
+                verifiedSame = fs.readFileSync(claimPath, "utf8") === rawFull;
+              } catch {
+                verifiedSame = true;
+              }
+              if (!verifiedSame && !fs.existsSync(lp)) {
+                try {
+                  fs.renameSync(claimPath, lp);
+                } catch {
+                  // ignore
+                }
+                return false;
+              }
+              try {
+                fs.unlinkSync(claimPath);
+              } catch {
+                // ignore
+              }
+              continue;
+            } catch {
+              if (!fs.existsSync(lp)) continue;
+            }
           }
         } catch {
-          // Lock vanished or unreadable — retry once if gone.
           if (!fs.existsSync(lp)) continue;
         }
         return false;
@@ -239,9 +382,43 @@ export class HistoryFtsStore {
     return false;
   }
 
-  private releaseLock(): void {
+  private touchLock(): void {
+    const myToken = this.lockToken;
+    if (!myToken) return;
+    const lp = this.lockPath();
     try {
-      fs.unlinkSync(this.lockPath());
+      const raw = fs.readFileSync(lp, "utf8").trim();
+      if (raw.startsWith("{")) {
+        const parsed = JSON.parse(raw) as { token?: string };
+        if (parsed.token && parsed.token !== myToken) return;
+      }
+      const now = new Date();
+      fs.utimesSync(lp, now, now);
+    } catch {
+      // ignore
+    }
+  }
+
+  private releaseLock(): void {
+    const myToken = this.lockToken;
+    this.lockToken = null;
+    if (!myToken) return;
+    const lp = this.lockPath();
+    try {
+      const raw = fs.readFileSync(lp, "utf8").trim();
+      if (raw.startsWith("{")) {
+        const parsed = JSON.parse(raw) as { token?: string };
+        if (parsed.token && parsed.token !== myToken) {
+          return;
+        }
+      }
+      const retiring = `${lp}.rel-${myToken}`;
+      try {
+        fs.renameSync(lp, retiring);
+        fs.unlinkSync(retiring);
+      } catch {
+        fs.unlinkSync(lp);
+      }
     } catch {
       // ignore
     }
@@ -252,13 +429,27 @@ export class HistoryFtsStore {
   }
 
   /**
-   * Close our local handle and try direct OS atomic rename (< 1 ms).
-   * Returns false on Windows EBUSY/EPERM/EACCES when another reader holds `indexDbPath` open.
+   * Checkpoint WAL, close our local handle, and try direct OS atomic rename (< 1 ms).
+   * NEVER deletes `-wal` or `-shm` before `renameSync` succeeds; if `-wal` still contains
+   * uncheckpointed frames or `renameSync` hits Windows `EBUSY`/`EPERM`/`EACCES`, returns `false`
+   * so `publishStagingViaWal` updates the intact live WAL database without data loss.
    */
   private tryAtomicRename(stagingDbPath: string): boolean {
+    if (this.indexDb) {
+      try {
+        this.indexDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {
+        // ignore
+      }
+    }
     this.closeIndexDb();
+    if (fileSize(`${this.indexDbPath}-wal`) > 0) {
+      return false;
+    }
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        fs.renameSync(stagingDbPath, this.indexDbPath);
+        secureChmod(this.indexDbPath, 0o600);
         for (const suffix of ["-wal", "-shm"]) {
           try {
             fs.unlinkSync(`${this.indexDbPath}${suffix}`);
@@ -266,7 +457,6 @@ export class HistoryFtsStore {
             // ignore
           }
         }
-        fs.renameSync(stagingDbPath, this.indexDbPath);
         return true;
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
@@ -300,6 +490,7 @@ export class HistoryFtsStore {
   rebuild(): IndexSyncResult {
     const t0 = performance.now();
     this.assertSourceReadyForRebuild();
+    this.cleanupOrphanStagingFiles();
     if (!this.acquireLock()) {
       throw new Error("Index rebuild already in progress (busy).");
     }
@@ -349,6 +540,7 @@ export class HistoryFtsStore {
     const run = (async (): Promise<IndexSyncResult> => {
       const t0 = performance.now();
       this.assertSourceReadyForRebuild();
+      this.cleanupOrphanStagingFiles();
       if (!this.acquireLock()) {
         throw new Error("Index rebuild already in progress (busy).");
       }
@@ -356,10 +548,13 @@ export class HistoryFtsStore {
       const workerUrl = new URL("./rebuild-worker.ts", import.meta.url).href;
       let worker: Worker | null = null;
       let reqId = 0;
+      const heartbeat = setInterval(() => this.touchLock(), 30_000);
+      heartbeat.unref?.();
 
       try {
         worker = new Worker(workerUrl);
         const activeWorker = worker;
+        const timeoutMs = this.workerTimeoutMs;
         const callWorker = (
           msg:
             | Omit<Extract<RebuildWorkerRequest, { action: "build" }>, "id">
@@ -367,22 +562,46 @@ export class HistoryFtsStore {
         ): Promise<RebuildWorkerResponse> =>
           new Promise((resolve, reject) => {
             const id = ++reqId;
-            const onMessage = (event: MessageEvent<RebuildWorkerResponse>) => {
-              if (event.data.id !== id) return;
+            let settled = false;
+            const finish = (fn: () => void) => {
+              if (settled) return;
+              settled = true;
               cleanup();
-              if (event.data.ok) resolve(event.data);
-              else reject(new Error(event.data.error));
+              fn();
+            };
+            const timer = setTimeout(() => {
+              finish(() => reject(new Error(`Worker rebuild timed out after ${timeoutMs} ms.`)));
+            }, timeoutMs);
+            timer.unref?.();
+            const onMessage = (event: MessageEvent<RebuildWorkerResponse>) => {
+              if (!event.data || event.data.id !== id) return;
+              finish(() => {
+                if (event.data.ok) resolve(event.data);
+                else reject(new Error(event.data.error));
+              });
             };
             const onError = (err: ErrorEvent | Error) => {
-              cleanup();
-              reject(err instanceof Error ? err : new Error(String(err.message ?? err)));
+              finish(() =>
+                reject(err instanceof Error ? err : new Error(String(err.message || "Worker error"))),
+              );
+            };
+            const onMessageError = () => {
+              finish(() => reject(new Error("Worker message deserialization failed (messageerror).")));
+            };
+            const onClose = () => {
+              finish(() => reject(new Error("Worker exited unexpectedly before completing rebuild.")));
             };
             const cleanup = () => {
+              clearTimeout(timer);
               activeWorker.removeEventListener("message", onMessage as EventListener);
               activeWorker.removeEventListener("error", onError as EventListener);
+              activeWorker.removeEventListener("messageerror", onMessageError as EventListener);
+              activeWorker.removeEventListener("close", onClose as EventListener);
             };
             activeWorker.addEventListener("message", onMessage as EventListener);
             activeWorker.addEventListener("error", onError as EventListener);
+            activeWorker.addEventListener("messageerror", onMessageError as EventListener);
+            activeWorker.addEventListener("close", onClose as EventListener);
             activeWorker.postMessage({ ...msg, id } as RebuildWorkerRequest);
           });
 
@@ -419,6 +638,7 @@ export class HistoryFtsStore {
         }
         throw err;
       } finally {
+        clearInterval(heartbeat);
         try {
           worker?.terminate();
         } catch {
@@ -446,15 +666,17 @@ export class HistoryFtsStore {
     schema: SourceSchema,
   ): boolean {
     const storedFp = this.getMeta(idx, "fingerprint");
+    const storedSchemaVer = this.getMeta(idx, "schema_version");
     const storedSchema = this.getMeta(idx, "source_schema");
     const storedIdentity = this.getMeta(idx, "source_identity");
     const lastSyncedAt = Number(this.getMeta(idx, "last_synced_at") ?? "0");
     const currentIdentity = computeSourceIdentity(src, this.sourceDbPath, schema);
-    const hasSyncSchema = ensureSessionSyncSchema(idx);
+    const hasSyncSchema = hasCurrentSessionSyncSchema(idx);
 
     return (
       !hasSyncSchema ||
       lastSyncedAt === 0 ||
+      storedSchemaVer !== String(INDEX_SCHEMA_VERSION) ||
       storedFp !== settingsFingerprint(settings) ||
       storedSchema !== schema ||
       storedIdentity !== currentIdentity
@@ -578,10 +800,17 @@ export class HistoryFtsStore {
         docsDeleted: 0,
         elapsedMs: Math.round(performance.now() - t0),
         totalDocs,
+        skippedBusy: true,
       };
     }
     try {
       return this.syncIncrementalUnlocked(src, idx, settings, schema, t0);
+    } catch (err) {
+      if (!isCorruptSqliteError(err)) throw err;
+      this.releaseLock();
+      this.closeIndexDb();
+      quarantineCorruptDbFiles(this.indexDbPath);
+      return this.rebuild();
     } finally {
       this.releaseLock();
     }
@@ -791,6 +1020,23 @@ export class HistoryFtsStore {
         };
       }
 
+      // Pre-extract all dirty sessions from the pinned `src` snapshot and compute the union of surviving keys
+      // so moving a message between two dirty sessions never deletes the moved doc regardless of iteration order.
+      const dirtyExtracted = new Map<string, { meta: SessionMeta; docs: ExtractedDoc[] }>();
+      const allDirtyFreshKeys = new Set<string>();
+      for (const sid of dirtySessionIds) {
+        const meta = sessions.get(sid);
+        if (!meta) continue;
+        const freshDocs = this.extractAllDocsForSession(src, meta, settings, schema);
+        dirtyExtracted.set(sid, { meta, docs: freshDocs });
+        for (const d of freshDocs) allDirtyFreshKeys.add(d.docKey);
+      }
+
+      // Release `opencode.db` WAL read snapshot immediately before opening write tx on `history-fts.db`
+      // so OpenCode WAL checkpointing is never held open during index writes.
+      endSrcTx();
+      const dvAfter = this.readDataVersion(src);
+
       const upsertStmt = idx.prepare(`
         INSERT INTO docs(
           doc_key, session_id, project_id, directory, session_title,
@@ -811,6 +1057,7 @@ export class HistoryFtsStore {
            OR docs.project_id != excluded.project_id
            OR docs.directory != excluded.directory
            OR docs.session_title != excluded.session_title
+           OR docs.message_id != excluded.message_id
            OR docs.role != excluded.role
            OR docs.part_type != excluded.part_type
            OR docs.tool_name != excluded.tool_name
@@ -822,18 +1069,6 @@ export class HistoryFtsStore {
       const upsertSessionSyncStmt = idx.prepare(SESSION_SYNC_UPSERT_SQL);
       const deleteDocKeyStmt = idx.prepare("DELETE FROM docs WHERE doc_key = ?");
       const existingKeysStmt = idx.prepare("SELECT doc_key FROM docs WHERE session_id = ?");
-
-      // Pre-extract all dirty sessions from the pinned `src` snapshot and compute the union of surviving keys
-      // so moving a message between two dirty sessions never deletes the moved doc regardless of iteration order.
-      const dirtyExtracted = new Map<string, { meta: SessionMeta; docs: ExtractedDoc[] }>();
-      const allDirtyFreshKeys = new Set<string>();
-      for (const sid of dirtySessionIds) {
-        const meta = sessions.get(sid);
-        if (!meta) continue;
-        const freshDocs = this.extractAllDocsForSession(src, meta, settings, schema);
-        dirtyExtracted.set(sid, { meta, docs: freshDocs });
-        for (const d of freshDocs) allDirtyFreshKeys.add(d.docKey);
-      }
 
       let docsUpserted = 0;
       let docsDeleted = 0;
@@ -902,7 +1137,11 @@ export class HistoryFtsStore {
         this.setMeta(idx, "last_synced_at", String(Date.now()));
         idx.exec("COMMIT;");
       } catch (err) {
-        idx.exec("ROLLBACK;");
+        try {
+          idx.exec("ROLLBACK;");
+        } catch {
+          // preserve original error
+        }
         throw err;
       } finally {
         upsertStmt.finalize();
@@ -913,9 +1152,7 @@ export class HistoryFtsStore {
         existingKeysStmt.finalize();
       }
 
-      endSrcTx();
-      // Only mark `dvBefore` as synced if NO concurrent write committed to `opencode.db` during this sync!
-      const dvAfter = this.readDataVersion(src);
+      // Only mark `dvBefore` as synced if NO concurrent write committed to `opencode.db` during source read!
       this.lastSyncedDataVersion = dvBefore !== null && dvAfter === dvBefore ? dvBefore : null;
 
       const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
@@ -947,13 +1184,18 @@ export class HistoryFtsStore {
     const byPartType: Record<string, number> = {};
     for (const row of grouped) byPartType[row.part_type] = row.c;
 
+    const storedVer = Number(this.getMeta(idx, "schema_version"));
+    const schemaVersion =
+      Number.isFinite(storedVer) && storedVer > 0 ? storedVer : INDEX_SCHEMA_VERSION;
+
     return {
+      protocolVersion: RPC_PROTOCOL_VERSION,
       sourceDbPath: this.sourceDbPath,
       sourceDbExists: fs.existsSync(this.sourceDbPath),
       sourceDbBytes: dbTotalSize(this.sourceDbPath),
       indexDbPath: this.indexDbPath,
       indexDbBytes: dbTotalSize(this.indexDbPath),
-      schemaVersion: INDEX_SCHEMA_VERSION,
+      schemaVersion,
       sourceSchema: schema,
       totalDocs,
       totalSessions,

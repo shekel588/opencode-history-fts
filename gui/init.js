@@ -173,6 +173,23 @@ function fmtTime(ts) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/**
+ * Lightweight client-side guard for live-typing in Regex mode so incomplete or
+ * catastrophic-backtracking patterns don't spam RPC calls on every keystroke.
+ * Explicit Submit / Search button still runs `runSearch` so user sees exact server errors.
+ * @param {string} pattern
+ */
+function isLiveRegexReady(pattern) {
+  if (!pattern || pattern.length > 256) return false;
+  if (/\([^()]*[+*][^()]*\)[+*{]/.test(pattern)) return false;
+  try {
+    new RegExp(pattern, "i");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** @param {any} hit */
 function hitTag(hit) {
   if (hit.partType === "title") return "title";
@@ -217,6 +234,7 @@ module.exports = plugin.defineWindow((ctx) => {
   /** @type {{
    *   project: { directory?: string; server?: string } | undefined;
    *   routedSessionId: string | null;
+   *   serverKey: string;
    *   routeKey: string;
    *   stats: any;
    *   statsLoading: boolean;
@@ -235,6 +253,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const state = {
     project: undefined,
     routedSessionId: null,
+    serverKey: "",
     routeKey: "",
     stats: null,
     statsLoading: false,
@@ -273,6 +292,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function trackProject() {
     const s = Sessions.Routed();
     const prevRouteKey = state.routeKey;
+    const prevServerKey = state.serverKey;
     state.routedSessionId = s?.id || null;
     if (s && s.directory) {
       state.project = { directory: s.directory, server: s.serverId };
@@ -281,13 +301,24 @@ module.exports = plugin.defineWindow((ctx) => {
     } else {
       state.project = { directory: undefined, server: Servers.Current() ?? undefined };
     }
-    const nextRouteKey = `${state.project?.server || "local"}|${state.project?.directory || ""}|${state.routedSessionId || ""}`;
+    const nextServerKey = state.project?.server || "local";
+    const nextRouteKey = `${nextServerKey}|${state.project?.directory || ""}|${state.routedSessionId || ""}`;
+    state.serverKey = nextServerKey;
     state.routeKey = nextRouteKey;
-    // Always invalidate results, in-flight search RPCs, AND in-flight stats RPCs whenever route changes.
+    // Always invalidate search results and in-flight search RPCs whenever any route segment changes.
     if (prevRouteKey && prevRouteKey !== nextRouteKey) {
-      statsSeq++;
-      state.statsLoading = false;
       invalidateResults();
+    }
+    // Invalidate and reload server stats whenever the target server changes (never cancel same-server stats on mere session switch!).
+    if (prevServerKey && prevServerKey !== nextServerKey) {
+      statsSeq++;
+      state.stats = null;
+      state.statsError = null;
+      state.statsLoading = false;
+      state.statsAttempted = false;
+      if (Server.IsLive()) {
+        void loadStats();
+      }
     }
   }
   trackProject();
@@ -343,14 +374,14 @@ module.exports = plugin.defineWindow((ctx) => {
   async function loadStats(opts) {
     if (state.statsLoading || !Server.IsLive()) return;
     const seq = ++statsSeq;
-    const reqRouteKey = state.routeKey;
+    const reqServerKey = state.serverKey;
     state.statsAttempted = true;
     state.statsLoading = true;
     state.statsError = null;
     changed.Fire();
     try {
       const stats = await rpc("stats", {});
-      if (seq !== statsSeq || reqRouteKey !== state.routeKey) return;
+      if (seq !== statsSeq || reqServerKey !== state.serverKey) return;
       state.stats = stats;
       if (stats?.settings) {
         const ds = stats.settings.defaultScope;
@@ -369,7 +400,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
       }
     } catch (err) {
-      if (seq !== statsSeq || reqRouteKey !== state.routeKey) return;
+      if (seq !== statsSeq || reqServerKey !== state.serverKey) return;
       state.statsError = err instanceof Error ? err.message : String(err);
     } finally {
       if (seq === statsSeq) {
@@ -499,10 +530,14 @@ module.exports = plugin.defineWindow((ctx) => {
     if (trimmed.length < 2) {
       return;
     }
+    if (state.regex && !isLiveRegexReady(trimmed)) {
+      return;
+    }
+    const delayMs = state.regex ? 350 : 100;
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
       void runSearch(trimmed);
-    }, 100);
+    }, delayMs);
   });
   queryEditor.Submitted.Connect((text) => {
     if (debounceTimer) {

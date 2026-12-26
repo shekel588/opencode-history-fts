@@ -4,17 +4,30 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { formatSearchMarkdown, formatStatsText } from "../src/core/format.ts";
 import { HistoryFtsStore } from "../src/core/index-db.ts";
-import { getGlobalOpencodeConfigPath } from "../src/core/paths.ts";
-import { parseDateRange, searchHistory } from "../src/core/search.ts";
-import { VALID_SETTING_KEYS } from "../src/core/settings.ts";
+import {
+  getAllGlobalOpencodeConfigPaths,
+  getGlobalOpencodeConfigPath,
+  getIndexDbPath,
+  getSettingsPath,
+} from "../src/core/paths.ts";
+import { parseDateRange, searchHistory, validateSafeRegex } from "../src/core/search.ts";
+import {
+  atomicWriteFile,
+  ensureSecureDir,
+  secureChmod,
+  stripBom,
+  VALID_SETTING_KEYS,
+} from "../src/core/settings.ts";
 import type { HistoryFtsSettings } from "../src/core/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, "..");
-const PKG = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8")) as {
+const PKG = JSON.parse(stripBom(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8"))) as {
   name: string;
   version: string;
 };
+
+const MAX_CONFIG_BACKUPS = 5;
 
 function printHelp(): void {
   console.log(`${PKG.name} v${PKG.version} — Instant FTS5 trigram history search for OpenCode
@@ -26,8 +39,9 @@ COMMANDS:
   install [--spec <pkg|file://>] [--keep-legacy] [--no-index]
       Add plugin to global opencode.json / opencode.jsonc, remove legacy opencode-history-search-v2
       (unless --keep-legacy), preserve existing plugin options, and build the initial FTS5 index.
-  uninstall [--spec <pkg|file://>]
-      Remove this plugin from global opencode.json / opencode.jsonc (index and settings files remain on disk).
+  uninstall [--spec <pkg|file://>] [--purge]
+      Remove this plugin from global opencode.json / opencode.jsonc (index and settings files remain
+      on disk unless --purge is passed).
   status
       Show source DB schema, FTS5 index metrics (including WAL), and active settings.
   reindex [--incremental]
@@ -42,10 +56,63 @@ COMMANDS:
 }
 
 /**
- * Strip single-line (`//`), block (`/* ... *\/`), and trailing commas from JSONC text
- * while respecting string literals. Also tracks whether comments were present.
+ * Shared JSONC lexical helpers: skip whitespace + `//` + `/* ... *\/` comments, and scan a JSON
+ * string literal while decoding standard JSON `\uXXXX` / escape sequences via `JSON.parse`.
  */
-function stripJsonc(text: string): string {
+function skipJsoncTrivia(raw: string, pos: number, limit = raw.length): number {
+  let i = pos;
+  while (i < limit) {
+    const ch = raw[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || /\s/.test(ch)) {
+      i++;
+    } else if (ch === "/" && raw[i + 1] === "/") {
+      i += 2;
+      while (i < limit && raw[i] !== "\n") i++;
+    } else if (ch === "/" && raw[i + 1] === "*") {
+      i += 2;
+      while (i < limit && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
+      i = Math.min(limit, i + 2);
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function readJsonStringToken(
+  raw: string,
+  pos: number,
+  limit = raw.length,
+): { value: string; start: number; end: number; nextPos: number; closed: boolean } {
+  const start = pos;
+  let i = pos + 1; // skip opening `"`
+  while (i < limit) {
+    if (raw[i] === "\\") {
+      i += 2;
+    } else if (raw[i] === '"') {
+      i++;
+      const literal = raw.slice(start, i);
+      let decoded = literal.slice(1, -1);
+      try {
+        const parsed: unknown = JSON.parse(literal);
+        if (typeof parsed === "string") decoded = parsed;
+      } catch {
+        // Keep raw inner slice if malformed; full parser gate validates document separately.
+      }
+      return { value: decoded, start, end: i, nextPos: i, closed: true };
+    } else {
+      i++;
+    }
+  }
+  return { value: raw.slice(start + 1, limit), start, end: limit, nextPos: limit, closed: false };
+}
+
+/**
+ * Strip UTF-8 BOM, single-line (`//`), block (`/* ... *\/`), and trailing commas from JSONC text
+ * while respecting string literals.
+ */
+function stripJsonc(input: string): string {
+  const text = stripBom(input);
   let out = "";
   let inStr = false;
   let escaped = false;
@@ -106,6 +173,25 @@ function stripJsonc(text: string): string {
   return clean;
 }
 
+function isStrictJsonText(raw: string): boolean {
+  const clean = stripBom(raw);
+  if (!clean.trim()) return true;
+  try {
+    JSON.parse(clean);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseConfigObject(raw: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(stripJsonc(raw));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("root must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
 function formatPluginValue(val: unknown, indent: string): string {
   const raw = JSON.stringify(val, null, 2);
   if (!raw.includes("\n")) return raw;
@@ -122,35 +208,9 @@ function parseArrayElementSpans(
 ): Array<{ start: number; end: number; commaPos: number }> {
   const spans: Array<{ start: number; end: number; commaPos: number }> = [];
   let i = openBracket + 1;
-  const skipWsAndComments = () => {
-    while (i < closeBracket) {
-      if (/\s/.test(raw[i])) {
-        i++;
-      } else if (raw[i] === "/" && raw[i + 1] === "/") {
-        i += 2;
-        while (i < closeBracket && raw[i] !== "\n") i++;
-      } else if (raw[i] === "/" && raw[i + 1] === "*") {
-        i += 2;
-        while (i < closeBracket && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
-        i += 2;
-      } else {
-        break;
-      }
-    }
-  };
-  const readString = () => {
-    i++;
-    while (i < closeBracket) {
-      if (raw[i] === "\\") i += 2;
-      else if (raw[i] === '"') {
-        i++;
-        return;
-      } else i++;
-    }
-  };
 
   while (i < closeBracket) {
-    skipWsAndComments();
+    i = skipJsoncTrivia(raw, i, closeBracket);
     if (i >= closeBracket) break;
     if (raw[i] === ",") {
       i++;
@@ -161,15 +221,10 @@ function parseArrayElementSpans(
     let end = i;
     while (i < closeBracket) {
       if (raw[i] === '"') {
-        readString();
+        i = readJsonStringToken(raw, i, closeBracket).nextPos;
         end = i;
-      } else if (raw[i] === "/" && raw[i + 1] === "/") {
-        i += 2;
-        while (i < closeBracket && raw[i] !== "\n") i++;
-      } else if (raw[i] === "/" && raw[i + 1] === "*") {
-        i += 2;
-        while (i < closeBracket && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
-        i += 2;
+      } else if (raw[i] === "/" && (raw[i + 1] === "/" || raw[i + 1] === "*")) {
+        i = skipJsoncTrivia(raw, i, closeBracket);
       } else if (raw[i] === "{" || raw[i] === "[") {
         depth++;
         i++;
@@ -199,47 +254,15 @@ function parseArrayElementSpans(
 
 /**
  * Inside a raw JSONC object `{ "package": "...", "options": { ... } }`, find the exact string literal
- * span of the top-level `"package"` value so upgrading the package spec preserves every comment inside `"options"`.
+ * span of the top-level `"package"` value (even when key uses `\uXXXX` escapes like `"pack\u0061ge"`)
+ * so upgrading the package spec preserves every comment inside `"options"`.
  */
 function findPackageValueSpanInObject(objRaw: string): { start: number; end: number } | null {
   let i = 0;
   let depth = 0;
-  const skipWsAndComments = () => {
-    while (i < objRaw.length) {
-      if (/\s/.test(objRaw[i])) {
-        i++;
-      } else if (objRaw[i] === "/" && objRaw[i + 1] === "/") {
-        i += 2;
-        while (i < objRaw.length && objRaw[i] !== "\n") i++;
-      } else if (objRaw[i] === "/" && objRaw[i + 1] === "*") {
-        i += 2;
-        while (i < objRaw.length && !(objRaw[i] === "*" && objRaw[i + 1] === "/")) i++;
-        i += 2;
-      } else {
-        break;
-      }
-    }
-  };
-  const readString = (): { value: string; start: number; end: number } => {
-    const start = i;
-    let val = "";
-    i++;
-    while (i < objRaw.length) {
-      if (objRaw[i] === "\\") {
-        val += objRaw[i] + (objRaw[i + 1] ?? "");
-        i += 2;
-      } else if (objRaw[i] === '"') {
-        i++;
-        return { value: val, start, end: i };
-      } else {
-        val += objRaw[i++];
-      }
-    }
-    return { value: val, start, end: i };
-  };
 
   while (i < objRaw.length) {
-    skipWsAndComments();
+    i = skipJsoncTrivia(objRaw, i);
     if (i >= objRaw.length) break;
     const ch = objRaw[i];
     if (ch === "{") {
@@ -249,15 +272,15 @@ function findPackageValueSpanInObject(objRaw: string): { start: number; end: num
       depth--;
       i++;
     } else if (ch === '"') {
-      const key = readString();
+      const key = readJsonStringToken(objRaw, i);
+      i = key.nextPos;
       if (depth === 1 && key.value === "package") {
-        skipWsAndComments();
+        i = skipJsoncTrivia(objRaw, i);
         if (objRaw[i] === ":") {
-          i++;
-          skipWsAndComments();
+          i = skipJsoncTrivia(objRaw, i + 1);
           if (objRaw[i] === '"') {
-            const v = readString();
-            return { start: v.start, end: v.end };
+            const v = readJsonStringToken(objRaw, i);
+            if (v.closed) return { start: v.start, end: v.end };
           }
         }
       }
@@ -278,12 +301,15 @@ function stableJson(val: unknown): string {
 
 function verifySerializedConfig(
   output: string,
-  isJsonc: boolean,
+  allowJsoncSyntax: boolean,
   originalConfig: Record<string, unknown>,
   expectedPlugins: unknown[],
 ): boolean {
   try {
-    const parsed = (isJsonc ? JSON.parse(stripJsonc(output)) : JSON.parse(output)) as Record<string, unknown>;
+    const cleanOut = stripBom(output);
+    const parsed = (
+      allowJsoncSyntax ? JSON.parse(stripJsonc(cleanOut)) : JSON.parse(cleanOut)
+    ) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
     if (!Array.isArray(parsed.plugins)) return false;
     if (stableJson(parsed.plugins) !== stableJson(expectedPlugins)) return false;
@@ -302,28 +328,16 @@ function findRootClosingBrace(raw: string): { closeIdx: number; lastTokenIdx: nu
   let depth = 0;
   let lastTokenIdx = -1;
   let lastToken = "";
-  const readString = () => {
-    i++;
-    while (i < raw.length) {
-      if (raw[i] === "\\") i += 2;
-      else if (raw[i] === '"') {
-        i++;
-        return;
-      } else i++;
-    }
-  };
   while (i < raw.length) {
-    if (/\s/.test(raw[i])) {
-      i++;
-    } else if (raw[i] === "/" && raw[i + 1] === "/") {
-      i += 2;
-      while (i < raw.length && raw[i] !== "\n") i++;
-    } else if (raw[i] === "/" && raw[i + 1] === "*") {
-      i += 2;
-      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
-      i += 2;
-    } else if (raw[i] === '"') {
-      readString();
+    if (/\s/.test(raw[i]) || (raw[i] === "/" && (raw[i + 1] === "/" || raw[i + 1] === "*"))) {
+      const next = skipJsoncTrivia(raw, i);
+      if (next > i) {
+        i = next;
+        continue;
+      }
+    }
+    if (raw[i] === '"') {
+      i = readJsonStringToken(raw, i).nextPos;
       lastTokenIdx = i - 1;
       lastToken = '"';
     } else if (raw[i] === "{") {
@@ -346,19 +360,72 @@ function findRootClosingBrace(raw: string): { closeIdx: number; lastTokenIdx: nu
   return null;
 }
 
+function findPluginsArraySpan(raw: string): { start: number; end: number } | null {
+  let i = 0;
+  let depth = 0;
+
+  while (i < raw.length) {
+    i = skipJsoncTrivia(raw, i);
+    if (i >= raw.length) break;
+    const ch = raw[i];
+    if (ch === "{") {
+      depth++;
+      i++;
+    } else if (ch === "}") {
+      depth--;
+      i++;
+    } else if (ch === '"') {
+      const tok = readJsonStringToken(raw, i);
+      i = tok.nextPos;
+      if (depth === 1 && tok.value === "plugins") {
+        i = skipJsoncTrivia(raw, i);
+        if (raw[i] === ":") {
+          i = skipJsoncTrivia(raw, i + 1);
+          if (raw[i] === "[") {
+            const start = i;
+            let arrDepth = 0;
+            while (i < raw.length) {
+              i = skipJsoncTrivia(raw, i);
+              if (i >= raw.length) break;
+              if (raw[i] === '"') {
+                i = readJsonStringToken(raw, i).nextPos;
+              } else if (raw[i] === "[") {
+                arrDepth++;
+                i++;
+              } else if (raw[i] === "]") {
+                arrDepth--;
+                i++;
+                if (arrDepth === 0) return { start, end: i };
+              } else {
+                i++;
+              }
+            }
+          }
+        }
+      }
+    } else {
+      i++;
+    }
+  }
+  return null;
+}
+
 /**
  * Edit only the changed elements inside `"plugins": [...]` (or insert `"plugins"` before the root `}`)
  * using strictly non-overlapping coordinate edits so top-level, inline, and nested comments stay intact.
- * Re-parses and verifies the entire document before replacing `configPath` on disk.
+ * Returns the verified serialized string ready for atomic replacement.
  */
-function writeConfigWithPlugins(
+function buildConfigWithPlugins(
   configPath: string,
-  originalRaw: string,
+  rawWithOptionalBom: string,
   originalConfig: Record<string, unknown>,
   nextPlugins: unknown[],
   editPlan?: { removeIndices: Set<number>; replaceAt?: Map<number, unknown>; append?: unknown[] },
-): void {
-  const isJsonc = configPath.toLowerCase().endsWith(".jsonc");
+): string {
+  const originalRaw = stripBom(rawWithOptionalBom);
+  const isJsoncExt = configPath.toLowerCase().endsWith(".jsonc");
+  // If a `.json` file already contained comments/trailing commas that OpenCode accepts, preserve them too.
+  const allowJsoncSyntax = isJsoncExt || !isStrictJsonText(originalRaw);
   const formattedArray = JSON.stringify(nextPlugins, null, 2)
     .split("\n")
     .map((line, i) => (i === 0 ? line : `  ${line}`))
@@ -372,8 +439,6 @@ function writeConfigWithPlugins(
     const base = span.start;
     const ops: Array<{ start: number; end: number; text: string }> = [];
 
-    // Identify the last kept element (if any) so we know whether a dangling trailing comma must be removed
-    // or a comma must be inserted before appended elements.
     let lastKeptIdx = -1;
     for (let idx = elemSpans.length - 1; idx >= 0; idx--) {
       if (!editPlan.removeIndices.has(idx)) {
@@ -386,8 +451,6 @@ function writeConfigWithPlugins(
     for (let idx = 0; idx < elemSpans.length; idx++) {
       const sp = elemSpans[idx];
       if (editPlan.removeIndices.has(idx)) {
-        // Delete ONLY the exact element value token and (separately) its own comma token.
-        // Never touch surrounding comments or neighboring tokens, guaranteeing zero range overlaps!
         ops.push({ start: sp.start - base, end: sp.end - base, text: "" });
         if (sp.commaPos >= 0) {
           ops.push({ start: sp.commaPos - base, end: sp.commaPos + 1 - base, text: "" });
@@ -396,7 +459,6 @@ function writeConfigWithPlugins(
         const replacementVal = editPlan.replaceAt.get(idx);
         const origText = originalRaw.slice(sp.start, sp.end);
         let replacedInPlace = false;
-        // When upgrading `{ "package": old, "options": { /* comments */ ... } }`, replace ONLY the `"package"` string!
         if (
           origText.trimStart().startsWith("{") &&
           replacementVal &&
@@ -408,7 +470,7 @@ function writeConfigWithPlugins(
           if (pkgSpan) {
             const candidate = `${origText.slice(0, pkgSpan.start)}${JSON.stringify((replacementVal as { package: string }).package)}${origText.slice(pkgSpan.end)}`;
             try {
-              const parsedCand = JSON.parse(stripJsonc(candidate));
+              const parsedCand: unknown = JSON.parse(stripJsonc(candidate));
               if (stableJson(parsedCand) === stableJson(replacementVal)) {
                 ops.push({
                   start: sp.start + pkgSpan.start - base,
@@ -432,26 +494,21 @@ function writeConfigWithPlugins(
       }
     }
 
-    // Handle the comma right after `lastKeptIdx`:
-    // - If we are NOT appending and `lastKeptIdx` has a comma whose following elements were all removed, remove that comma in strict JSON.
-    // - If we ARE appending and `lastKeptIdx` has NO comma, insert `,` immediately at `lastKept.end` (BEFORE any trailing `//` comment!).
     if (lastKeptIdx >= 0) {
       const lastKept = elemSpans[lastKeptIdx];
-      if (!willAppend && !isJsonc && lastKept.commaPos >= 0) {
+      if (!willAppend && !isJsoncExt && lastKept.commaPos >= 0) {
         ops.push({ start: lastKept.commaPos - base, end: lastKept.commaPos + 1 - base, text: "" });
       } else if (willAppend && lastKept.commaPos < 0) {
         ops.push({ start: lastKept.end - base, end: lastKept.end - base, text: "," });
       }
     }
 
-    // Apply all non-overlapping ops from right to left.
     ops.sort((a, b) => (b.start !== a.start ? b.start - a.start : b.end - a.end));
     let arrText = originalRaw.slice(span.start, span.end);
     for (const op of ops) {
       arrText = `${arrText.slice(0, op.start)}${op.text}${arrText.slice(op.end)}`;
     }
 
-    // Append new entries right before the closing `]`.
     if (willAppend && editPlan.append) {
       const closePos = arrText.lastIndexOf("]");
       const beforeClose = arrText.slice(0, closePos);
@@ -468,14 +525,13 @@ function writeConfigWithPlugins(
       }
     }
 
-    // Tidy empty array `[   ]` -> `[]` (only if no comments exist inside).
     const inner = arrText.slice(1, -1);
     if (inner.trim() === "") {
       arrText = "[]";
     }
 
     const candidate = `${originalRaw.slice(0, span.start)}${arrText}${originalRaw.slice(span.end)}`;
-    if (verifySerializedConfig(candidate, isJsonc, originalConfig, nextPlugins)) {
+    if (verifySerializedConfig(candidate, allowJsoncSyntax, originalConfig, nextPlugins)) {
       output = candidate;
     }
   }
@@ -483,7 +539,7 @@ function writeConfigWithPlugins(
   // Fallback 1: replace only the `"plugins": [...]` span cleanly (preserves outer comments).
   if (!output && span) {
     const candidate = `${originalRaw.slice(0, span.start)}${formattedArray}${originalRaw.slice(span.end)}`;
-    if (verifySerializedConfig(candidate, isJsonc, originalConfig, nextPlugins)) {
+    if (verifySerializedConfig(candidate, allowJsoncSyntax, originalConfig, nextPlugins)) {
       output = candidate;
     }
   }
@@ -497,7 +553,7 @@ function writeConfigWithPlugins(
       const candidate = needsComma
         ? `${originalRaw.slice(0, insertAt)},${originalRaw.slice(insertAt, rootInfo.closeIdx)}  "plugins": ${formattedArray}\n${originalRaw.slice(rootInfo.closeIdx)}`
         : `${originalRaw.slice(0, rootInfo.closeIdx)}${originalRaw.slice(0, rootInfo.closeIdx).endsWith("\n") ? "" : "\n"}  "plugins": ${formattedArray}\n${originalRaw.slice(rootInfo.closeIdx)}`;
-      if (verifySerializedConfig(candidate, isJsonc, originalConfig, nextPlugins)) {
+      if (verifySerializedConfig(candidate, allowJsoncSyntax, originalConfig, nextPlugins)) {
         output = candidate;
       }
     }
@@ -507,7 +563,7 @@ function writeConfigWithPlugins(
   if (!output) {
     const merged: Record<string, unknown> = { ...originalConfig, plugins: nextPlugins };
     const candidate = `${JSON.stringify(merged, null, 2)}\n`;
-    if (verifySerializedConfig(candidate, isJsonc, originalConfig, nextPlugins)) {
+    if (verifySerializedConfig(candidate, allowJsoncSyntax, originalConfig, nextPlugins)) {
       output = candidate;
     }
   }
@@ -515,92 +571,48 @@ function writeConfigWithPlugins(
   if (!output) {
     throw new Error(`Refused to write ${configPath}: post-edit JSON validation failed; original file untouched.`);
   }
-
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  const tmp = `${configPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, output, "utf8");
-  fs.renameSync(tmp, configPath);
+  return output;
 }
 
-function findPluginsArraySpan(raw: string): { start: number; end: number } | null {
-  let i = 0;
-  let depth = 0;
-  const skipWsAndComments = () => {
-    while (i < raw.length) {
-      if (/\s/.test(raw[i])) {
-        i++;
-      } else if (raw[i] === "/" && raw[i + 1] === "/") {
-        i += 2;
-        while (i < raw.length && raw[i] !== "\n") i++;
-      } else if (raw[i] === "/" && raw[i + 1] === "*") {
-        i += 2;
-        while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
-        i += 2;
-      } else {
-        break;
-      }
-    }
-  };
-  const readString = (): string => {
-    let s = "";
-    i++; // skip opening quote
-    while (i < raw.length) {
-      if (raw[i] === "\\") {
-        s += raw[i] + (raw[i + 1] ?? "");
-        i += 2;
-      } else if (raw[i] === '"') {
-        i++;
-        return s;
-      } else {
-        s += raw[i++];
-      }
-    }
-    return s;
-  };
+function writeRotatedBackup(configPath: string): string {
+  const dir = path.dirname(configPath);
+  ensureSecureDir(dir);
+  const basePrefix = `${path.basename(configPath)}.bak-before-history-fts-`;
+  const backup = `${configPath}.bak-before-history-fts-${Date.now()}`;
+  fs.copyFileSync(configPath, backup);
+  secureChmod(backup, 0o600);
 
-  while (i < raw.length) {
-    skipWsAndComments();
-    if (i >= raw.length) break;
-    const ch = raw[i];
-    if (ch === "{") {
-      depth++;
-      i++;
-    } else if (ch === "}") {
-      depth--;
-      i++;
-    } else if (ch === '"') {
-      const str = readString();
-      if (depth === 1 && str === "plugins") {
-        skipWsAndComments();
-        if (raw[i] === ":") {
-          i++;
-          skipWsAndComments();
-          if (raw[i] === "[") {
-            const start = i;
-            let arrDepth = 0;
-            while (i < raw.length) {
-              skipWsAndComments();
-              if (raw[i] === '"') {
-                readString();
-              } else if (raw[i] === "[") {
-                arrDepth++;
-                i++;
-              } else if (raw[i] === "]") {
-                arrDepth--;
-                i++;
-                if (arrDepth === 0) return { start, end: i };
-              } else {
-                i++;
-              }
-            }
-          }
+  try {
+    const existing = fs
+      .readdirSync(dir)
+      .filter((name) => name.startsWith(basePrefix))
+      .map((name) => {
+        const full = path.join(dir, name);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(full).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        return { name, full, mtimeMs };
+      })
+      .sort((a, b) => (a.mtimeMs !== b.mtimeMs ? a.mtimeMs - b.mtimeMs : a.name.localeCompare(b.name)));
+
+    while (existing.length > MAX_CONFIG_BACKUPS) {
+      const oldest = existing.shift();
+      if (oldest) {
+        try {
+          fs.unlinkSync(oldest.full);
+        } catch {
+          // ignore
         }
       }
-    } else {
-      i++;
     }
+  } catch {
+    // ignore backup rotation errors
   }
-  return null;
+
+  return backup;
 }
 
 function defaultInstallSpec(): string {
@@ -623,29 +635,67 @@ function entrySpec(entry: unknown): string {
   return "";
 }
 
+/**
+ * Strictly parse and validate a local `file:` URL, rejecting remote hosts (`file://attacker/...`)
+ * and Windows UNC paths (`\\server\share`) so config inspection can NEVER trigger outbound SMB / Net-NTLMv2 traffic.
+ */
+export function parseSafeLocalFileUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!/^file:/i.test(trimmed)) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "file:") return null;
+    if (u.hostname !== "" && u.hostname.toLowerCase() !== "localhost") return null;
+    const fsPath = fileURLToPath(u);
+    if (fsPath.startsWith("\\\\") || fsPath.startsWith("//")) return null;
+    return path.resolve(fsPath);
+  } catch {
+    return null;
+  }
+}
+
+function canonicalizeLocalFileSpec(raw: string): string | null {
+  const localPath = parseSafeLocalFileUrl(raw);
+  if (!localPath) return null;
+  let resolved = localPath;
+  try {
+    if (fs.existsSync(localPath)) {
+      resolved = fs.realpathSync.native(localPath);
+    }
+  } catch {
+    resolved = localPath;
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 function matchesTargets(entry: unknown, targets: string[]): boolean {
   const raw = entrySpec(entry);
   if (!raw) return false;
   const norm = normalizeSpec(raw);
   const isFile = norm.startsWith("file:");
+  const canonEntry = isFile ? canonicalizeLocalFileSpec(raw) : null;
   return targets.some((t) => {
     const nt = normalizeSpec(t);
     if (isFile) {
-      // For local file: specs, match exact normalized URL only (never arbitrary substring/suffix!).
+      if (!nt.startsWith("file:")) return false;
+      const canonTarget = canonicalizeLocalFileSpec(t);
+      if (canonEntry && canonTarget) return canonEntry === canonTarget;
+      // Reject invalid/UNC file: URLs; never fall back to substring matching.
+      if (!canonEntry || !canonTarget) return false;
       return norm === nt;
     }
     return norm === nt || norm.startsWith(`${nt}@`);
   });
 }
 
-function isCustomLocalMatch(entry: unknown): boolean {
+export function isCustomLocalMatch(entry: unknown): boolean {
   const raw = entrySpec(entry);
-  if (!raw.startsWith("file:")) return false;
+  const dir = parseSafeLocalFileUrl(raw);
+  if (!dir) return false;
   try {
-    const dir = fileURLToPath(raw);
     const pkgFile = path.join(dir, "package.json");
     if (fs.existsSync(pkgFile)) {
-      const p = JSON.parse(fs.readFileSync(pkgFile, "utf8")) as { name?: string };
+      const p = JSON.parse(stripBom(fs.readFileSync(pkgFile, "utf8"))) as { name?: string };
       return p.name === PKG.name;
     }
   } catch {
@@ -660,7 +710,7 @@ function installedSpecMarkerPath(): string {
 
 function readInstalledSpecMarker(): string | null {
   try {
-    const s = fs.readFileSync(installedSpecMarkerPath(), "utf8").trim();
+    const s = stripBom(fs.readFileSync(installedSpecMarkerPath(), "utf8")).trim();
     return s || null;
   } catch {
     return null;
@@ -677,8 +727,7 @@ function writeInstalledSpecMarker(spec: string | null): void {
     }
     return;
   }
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  fs.writeFileSync(p, `${spec}\n`, "utf8");
+  atomicWriteFile(p, `${spec}\n`);
 }
 
 function cmdInstall(args: string[]): void {
@@ -707,88 +756,20 @@ function cmdInstall(args: string[]): void {
 
   const spec = explicitSpec ?? defaultInstallSpec();
 
-  const configPath = getGlobalOpencodeConfigPath();
-  let originalRaw = "";
-  let config: Record<string, unknown> = {};
-  if (fs.existsSync(configPath)) {
-    originalRaw = fs.readFileSync(configPath, "utf8");
+  // Fail fast if an existing config file is already syntactically broken BEFORE running a long index build.
+  const precheckPath = getGlobalOpencodeConfigPath();
+  if (fs.existsSync(precheckPath)) {
     try {
-      const parsed = JSON.parse(stripJsonc(originalRaw));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("root must be a JSON object");
-      }
-      config = parsed as Record<string, unknown>;
+      parseConfigObject(fs.readFileSync(precheckPath, "utf8"));
     } catch (err) {
       console.error(
-        `Failed to parse ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to parse ${precheckPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
       process.exit(1);
     }
   }
 
-  const list = Array.isArray(config.plugins) ? [...config.plugins] : [];
-  const prevMarker = readInstalledSpecMarker();
-  const ourTargets = [PKG.name, "history-fts", defaultInstallSpec(), spec];
-  if (prevMarker) ourTargets.push(prevMarker);
-  const isOurs = (e: unknown) => matchesTargets(e, ourTargets) || isCustomLocalMatch(e);
-  const isLegacy = (e: unknown) => matchesTargets(e, ["opencode-history-search-v2"]);
-
-  // Preserve existing `{ package, options }` across reinstalls and npm version upgrades of our plugin.
-  // When switching to a distinct custom `file:` `--spec`, only preserve options if that exact spec already had them.
-  let preservedOptions: Record<string, unknown> | undefined;
-  const specIsNpmPkg =
-    !spec.toLowerCase().startsWith("file:") &&
-    (normalizeSpec(spec) === normalizeSpec(PKG.name) ||
-      normalizeSpec(spec).startsWith(`${normalizeSpec(PKG.name)}@`));
-  for (const e of list) {
-    if (!e || typeof e !== "object" || !("options" in e)) continue;
-    const sameTarget = !explicitSpec
-      ? isOurs(e)
-      : matchesTargets(e, [explicitSpec]) || (specIsNpmPkg && matchesTargets(e, [PKG.name]));
-    if (sameTarget) {
-      const opts = (e as { options?: unknown }).options;
-      if (opts && typeof opts === "object" && !Array.isArray(opts)) {
-        preservedOptions = opts as Record<string, unknown>;
-        break;
-      }
-    }
-  }
-
-  const nextEntry = preservedOptions ? { package: spec, options: preservedOptions } : spec;
-
-  let removedLegacy = false;
-  const filtered: unknown[] = [];
-  const removeIndices = new Set<number>();
-  const replaceAt = new Map<number, unknown>();
-  let replacedExisting = false;
-
-  for (let idx = 0; idx < list.length; idx++) {
-    const e = list[idx];
-    if (isOurs(e)) {
-      if (!replacedExisting) {
-        replacedExisting = true;
-        replaceAt.set(idx, nextEntry);
-        filtered.push(nextEntry);
-      } else {
-        removeIndices.add(idx);
-      }
-      continue;
-    }
-    if (!keepLegacy && isLegacy(e)) {
-      removedLegacy = true;
-      removeIndices.add(idx);
-      continue;
-    }
-    filtered.push(e);
-  }
-
-  const append: unknown[] = [];
-  if (!replacedExisting) {
-    filtered.push(nextEntry);
-    append.push(nextEntry);
-  }
-
-  // Build index BEFORE editing opencode.json so OpenCode's file watcher sees a ready index.
+  // Build index BEFORE editing opencode.json / opencode.jsonc so OpenCode's file watcher sees a ready index.
   if (!noIndex) {
     const store = new HistoryFtsStore();
     try {
@@ -801,26 +782,190 @@ function cmdInstall(args: string[]): void {
     }
   }
 
-  if (originalRaw) {
-    const backup = `${configPath}.bak-before-history-fts-${Date.now()}`;
-    fs.copyFileSync(configPath, backup);
-    console.log(`Backup written: ${backup}`);
+  // Re-read the active config file AFTER indexing completes (with optimistic concurrency check)
+  // so edits made to opencode.json / opencode.jsonc while indexing was running are never overwritten!
+  let appliedPath = "";
+  let removedLegacy = false;
+  const prevMarker = readInstalledSpecMarker();
+  const ourTargets = [PKG.name, "history-fts", defaultInstallSpec(), spec];
+  if (prevMarker) ourTargets.push(prevMarker);
+  const isOurs = (e: unknown) => matchesTargets(e, ourTargets) || isCustomLocalMatch(e);
+  const isLegacy = (e: unknown) => matchesTargets(e, ["opencode-history-search-v2"]);
+  const specIsNpmPkg =
+    !spec.toLowerCase().startsWith("file:") &&
+    (normalizeSpec(spec) === normalizeSpec(PKG.name) ||
+      normalizeSpec(spec).startsWith(`${normalizeSpec(PKG.name)}@`));
+
+  let committed = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const configPath = getGlobalOpencodeConfigPath();
+    const existed = fs.existsSync(configPath);
+    const currentRaw = existed ? fs.readFileSync(configPath, "utf8") : "";
+    let config: Record<string, unknown> = {};
+    if (existed) {
+      try {
+        config = parseConfigObject(currentRaw);
+      } catch (err) {
+        console.error(
+          `Failed to parse ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        process.exit(1);
+      }
+    }
+
+    const list = Array.isArray(config.plugins) ? [...config.plugins] : [];
+    let preservedOptions: Record<string, unknown> | undefined;
+    let optionsSourceIdx = -1;
+
+    for (let idx = 0; idx < list.length; idx++) {
+      const e = list[idx];
+      if (!e || typeof e !== "object" || !("options" in e)) continue;
+      const sameTarget = !explicitSpec
+        ? isOurs(e)
+        : matchesTargets(e, [explicitSpec]) || (specIsNpmPkg && matchesTargets(e, [PKG.name]));
+      if (sameTarget) {
+        const opts = (e as { options?: unknown }).options;
+        if (opts && typeof opts === "object" && !Array.isArray(opts)) {
+          preservedOptions = opts as Record<string, unknown>;
+          optionsSourceIdx = idx;
+          break;
+        }
+      }
+    }
+
+    const nextEntry = preservedOptions ? { package: spec, options: preservedOptions } : spec;
+    // Prefer keeping the object entry that carries `options` (and its inner comments!) in place when deduplicating.
+    const keepOurIdx = optionsSourceIdx >= 0 ? optionsSourceIdx : list.findIndex((e) => isOurs(e));
+
+    removedLegacy = false;
+    const filtered: unknown[] = [];
+    const removeIndices = new Set<number>();
+    const replaceAt = new Map<number, unknown>();
+
+    for (let idx = 0; idx < list.length; idx++) {
+      const e = list[idx];
+      if (isOurs(e)) {
+        if (idx === keepOurIdx) {
+          replaceAt.set(idx, nextEntry);
+          filtered.push(nextEntry);
+        } else {
+          removeIndices.add(idx);
+        }
+        continue;
+      }
+      if (!keepLegacy && isLegacy(e)) {
+        removedLegacy = true;
+        removeIndices.add(idx);
+        continue;
+      }
+      filtered.push(e);
+    }
+
+    const append: unknown[] = [];
+    if (keepOurIdx < 0) {
+      filtered.push(nextEntry);
+      append.push(nextEntry);
+    }
+
+    let serialized: string;
+    try {
+      serialized = buildConfigWithPlugins(configPath, currentRaw, config, filtered, {
+        removeIndices,
+        replaceAt,
+        append,
+      });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+
+    // Verify file did not change on disk during serialization before taking backup & swapping.
+    const nowExists = fs.existsSync(configPath);
+    const verifyRaw = nowExists ? fs.readFileSync(configPath, "utf8") : "";
+    if (nowExists !== existed || verifyRaw !== currentRaw) {
+      continue;
+    }
+
+    if (existed && currentRaw) {
+      const backup = writeRotatedBackup(configPath);
+      console.log(`Backup written: ${backup}`);
+    }
+    atomicWriteFile(configPath, serialized);
+    appliedPath = configPath;
+    committed = true;
+    break;
   }
-  try {
-    writeConfigWithPlugins(configPath, originalRaw, config, filtered, { removeIndices, replaceAt, append });
-  } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
+
+  if (!committed) {
+    console.error(
+      "Refused to overwrite OpenCode config due to concurrent external modifications; please re-run install.",
+    );
     process.exit(1);
   }
+
+  // If both `opencode.jsonc` and `opencode.json` exist, prune stale duplicate plugin entries from the inactive file.
+  for (const candidatePath of getAllGlobalOpencodeConfigPaths()) {
+    if (candidatePath === appliedPath || !fs.existsSync(candidatePath)) continue;
+    try {
+      const secRaw = fs.readFileSync(candidatePath, "utf8");
+      const secCfg = parseConfigObject(secRaw);
+      if (!Array.isArray(secCfg.plugins)) continue;
+      const secRemove = new Set<number>();
+      const secNext: unknown[] = [];
+      for (let idx = 0; idx < secCfg.plugins.length; idx++) {
+        const e = secCfg.plugins[idx];
+        if (isOurs(e) || (!keepLegacy && isLegacy(e))) {
+          secRemove.add(idx);
+        } else {
+          secNext.push(e);
+        }
+      }
+      if (secRemove.size > 0) {
+        const secOut = buildConfigWithPlugins(candidatePath, secRaw, secCfg, secNext, {
+          removeIndices: secRemove,
+        });
+        writeRotatedBackup(candidatePath);
+        atomicWriteFile(candidatePath, secOut);
+      }
+    } catch {
+      // Leave secondary file untouched if unreadable/unmanaged.
+    }
+  }
+
   writeInstalledSpecMarker(explicitSpec ?? null);
-  console.log(`Installed "${spec}" into ${configPath}`);
+  console.log(`Installed "${spec}" into ${appliedPath}`);
   if (removedLegacy) {
     console.log("Removed legacy opencode-history-search-v2 entry.");
   }
 }
 
+function purgePluginDataFiles(): void {
+  const indexDb = getIndexDbPath();
+  const settingsFile = getSettingsPath();
+  for (const target of [
+    indexDb,
+    `${indexDb}-wal`,
+    `${indexDb}-shm`,
+    `${indexDb}.lock`,
+    settingsFile,
+  ]) {
+    if (!fs.existsSync(target)) continue;
+    try {
+      fs.unlinkSync(target);
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === "EBUSY" || code === "EPERM" || code === "EACCES") {
+        console.warn(
+          `Warning: could not remove ${target} (file is open in a running OpenCode instance).`,
+        );
+      }
+    }
+  }
+}
+
 function cmdUninstall(args: string[]): void {
   let explicitSpec: string | undefined;
+  let purge = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--spec") {
@@ -830,58 +975,102 @@ function cmdUninstall(args: string[]): void {
         process.exit(1);
       }
       explicitSpec = val;
+    } else if (a === "--purge") {
+      purge = true;
     } else {
       console.error(`Unknown option for uninstall: "${a}".`);
       process.exit(1);
     }
   }
-  const configPath = getGlobalOpencodeConfigPath();
-  if (!fs.existsSync(configPath)) {
-    console.log(`Config not found: ${configPath}`);
+
+  const existingPaths = getAllGlobalOpencodeConfigPaths().filter((p) => fs.existsSync(p));
+  if (existingPaths.length === 0) {
+    writeInstalledSpecMarker(null);
+    if (purge) purgePluginDataFiles();
+    console.log(`Config not found: ${getGlobalOpencodeConfigPath()}`);
     return;
   }
-  const originalRaw = fs.readFileSync(configPath, "utf8");
-  let config: Record<string, unknown>;
-  try {
-    config = JSON.parse(stripJsonc(originalRaw)) as Record<string, unknown>;
-  } catch (err) {
-    console.error(
-      `Failed to parse ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    process.exit(1);
-  }
 
-  const list = Array.isArray(config.plugins) ? config.plugins : [];
   const prevMarker = readInstalledSpecMarker();
   const targets = [PKG.name, "history-fts", defaultInstallSpec()];
   if (explicitSpec) targets.push(explicitSpec);
   if (prevMarker) targets.push(prevMarker);
 
-  const removeIndices = new Set<number>();
-  const next: unknown[] = [];
-  for (let idx = 0; idx < list.length; idx++) {
-    const e = list[idx];
-    if (matchesTargets(e, targets) || isCustomLocalMatch(e)) {
-      removeIndices.add(idx);
-      continue;
+  // Parse all existing config files upfront so malformed input never partially mutates disk state.
+  const parsedFiles: Array<{
+    configPath: string;
+    originalRaw: string;
+    config: Record<string, unknown>;
+    removeIndices: Set<number>;
+    next: unknown[];
+  }> = [];
+
+  for (const configPath of existingPaths) {
+    const originalRaw = fs.readFileSync(configPath, "utf8");
+    let config: Record<string, unknown>;
+    try {
+      config = parseConfigObject(originalRaw);
+    } catch (err) {
+      console.error(
+        `Failed to parse ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      process.exit(1);
     }
-    next.push(e);
+    const list = Array.isArray(config.plugins) ? config.plugins : [];
+    const removeIndices = new Set<number>();
+    const next: unknown[] = [];
+    for (let idx = 0; idx < list.length; idx++) {
+      const e = list[idx];
+      if (matchesTargets(e, targets) || isCustomLocalMatch(e)) {
+        removeIndices.add(idx);
+        continue;
+      }
+      next.push(e);
+    }
+    parsedFiles.push({ configPath, originalRaw, config, removeIndices, next });
   }
-  if (removeIndices.size === 0) {
+
+  const toModify = parsedFiles.filter((f) => f.removeIndices.size > 0);
+  if (toModify.length === 0) {
     writeInstalledSpecMarker(null);
-    console.log("Plugin was not present in global config.");
+    if (purge) purgePluginDataFiles();
+    console.log(
+      purge
+        ? "Plugin was not present in global config (purged index and settings files)."
+        : "Plugin was not present in global config.",
+    );
     return;
   }
-  const backup = `${configPath}.bak-before-history-fts-${Date.now()}`;
-  fs.copyFileSync(configPath, backup);
-  try {
-    writeConfigWithPlugins(configPath, originalRaw, config, next, { removeIndices });
-  } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
-    process.exit(1);
+
+  for (const item of toModify) {
+    let serialized: string;
+    try {
+      serialized = buildConfigWithPlugins(
+        item.configPath,
+        item.originalRaw,
+        item.config,
+        item.next,
+        { removeIndices: item.removeIndices },
+      );
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    writeRotatedBackup(item.configPath);
+    atomicWriteFile(item.configPath, serialized);
   }
+
   writeInstalledSpecMarker(null);
-  console.log(`Removed ${PKG.name} from ${configPath} (index and settings files kept on disk).`);
+  if (purge) {
+    purgePluginDataFiles();
+    console.log(
+      `Removed ${PKG.name} from ${toModify.map((f) => f.configPath).join(", ")} and purged index/settings files.`,
+    );
+  } else {
+    console.log(
+      `Removed ${PKG.name} from ${toModify[0].configPath} (index and settings files kept on disk).`,
+    );
+  }
 }
 
 function cmdSearch(args: string[]): void {
@@ -946,7 +1135,7 @@ function cmdSearch(args: string[]): void {
 
   if (regex) {
     try {
-      new RegExp(query, caseSensitive ? "" : "i");
+      validateSafeRegex(query, caseSensitive ? "" : "i");
     } catch (err) {
       console.error(`Invalid --regex "${query}": ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
@@ -1007,7 +1196,8 @@ function cmdConfig(args: string[]): void {
         key === "searchAllProjectsByDefault" ||
         key === "autoSync" ||
         key === "replaceNativeShortcut" ||
-        key === "showSidebarSearch"
+        key === "showSidebarSearch" ||
+        key === "allowAgentSettingsWrite"
       ) {
         if (val !== "true" && val !== "false") {
           console.error(`Invalid boolean for ${key}: "${val}". Expected true or false.`);
@@ -1037,55 +1227,64 @@ function cmdConfig(args: string[]): void {
   }
 }
 
-const [cmd, ...rest] = process.argv.slice(2);
+function runCliMain(): void {
+  const [cmd, ...rest] = process.argv.slice(2);
 
-if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
-  printHelp();
-} else if (cmd === "--version" || cmd === "-v") {
-  console.log(PKG.version);
-} else if (cmd === "install") {
-  cmdInstall(rest);
-} else if (cmd === "uninstall") {
-  cmdUninstall(rest);
-} else if (cmd === "status") {
-  if (rest.length > 0) {
-    console.error(`Unknown option for status: "${rest[0]}".`);
-    process.exit(1);
-  }
-  const store = new HistoryFtsStore();
-  try {
-    console.log(formatStatsText(store.getStats()));
-  } finally {
-    store.close();
-  }
-} else if (cmd === "reindex") {
-  let incremental = false;
-  for (const a of rest) {
-    if (a === "--incremental") {
-      incremental = true;
-    } else {
-      console.error(`Unknown option for reindex: "${a}". Expected "--incremental" or no flags.`);
+  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
+    printHelp();
+  } else if (cmd === "--version" || cmd === "-v") {
+    console.log(PKG.version);
+  } else if (cmd === "install") {
+    cmdInstall(rest);
+  } else if (cmd === "uninstall") {
+    cmdUninstall(rest);
+  } else if (cmd === "status") {
+    if (rest.length > 0) {
+      console.error(`Unknown option for status: "${rest[0]}".`);
       process.exit(1);
     }
-  }
-  const store = new HistoryFtsStore();
-  try {
-    const res = incremental ? store.syncIncremental() : store.rebuild();
-    console.log(
-      `Index ${res.mode}: ${res.totalDocs.toLocaleString()} docs (${res.docsUpserted} upserted, ${res.docsDeleted} deleted, ${res.sessionsScanned} sessions) in ${res.elapsedMs} ms.`,
-    );
-  } catch (err) {
-    console.error(`Reindex error: ${err instanceof Error ? err.message : String(err)}`);
+    const store = new HistoryFtsStore();
+    try {
+      console.log(formatStatsText(store.getStats()));
+    } finally {
+      store.close();
+    }
+  } else if (cmd === "reindex") {
+    let incremental = false;
+    for (const a of rest) {
+      if (a === "--incremental") {
+        incremental = true;
+      } else {
+        console.error(`Unknown option for reindex: "${a}". Expected "--incremental" or no flags.`);
+        process.exit(1);
+      }
+    }
+    const store = new HistoryFtsStore();
+    try {
+      const res = incremental ? store.syncIncremental() : store.rebuild();
+      if (res.skippedBusy) {
+        throw new Error("Index rebuild already in progress (busy).");
+      }
+      console.log(
+        `Index ${res.mode}: ${res.totalDocs.toLocaleString()} docs (${res.docsUpserted} upserted, ${res.docsDeleted} deleted, ${res.sessionsScanned} sessions) in ${res.elapsedMs} ms.`,
+      );
+    } catch (err) {
+      console.error(`Reindex error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    } finally {
+      store.close();
+    }
+  } else if (cmd === "search") {
+    cmdSearch(rest);
+  } else if (cmd === "config") {
+    cmdConfig(rest);
+  } else {
+    console.error(`Unknown command: ${cmd}`);
+    printHelp();
     process.exit(1);
-  } finally {
-    store.close();
   }
-} else if (cmd === "search") {
-  cmdSearch(rest);
-} else if (cmd === "config") {
-  cmdConfig(rest);
-} else {
-  console.error(`Unknown command: ${cmd}`);
-  printHelp();
-  process.exit(1);
+}
+
+if (import.meta.main) {
+  runCliMain();
 }

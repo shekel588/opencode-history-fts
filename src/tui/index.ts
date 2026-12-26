@@ -20,7 +20,21 @@ function errText(err: unknown): string {
 
 function clip(text: string, max: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+  if (max <= 0) return "";
+  return clean.length > max ? `${clean.slice(0, Math.max(1, max - 1))}…` : clean;
+}
+
+/**
+ * Format directory compactly using its final path segment (e.g. `work`, `opencode-history-fts`)
+ * so OpenCode's fixed-width TUI select modal keeps session titles and matched snippets readable
+ * instead of filling the row with a 42-char Temp/Users prefix.
+ */
+function shortDirectory(dir: string): string {
+  const trimmed = dir.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const leaf = parts.length > 0 ? parts[parts.length - 1] : trimmed;
+  return clip(leaf, 16);
 }
 
 const SCOPES: readonly SearchScope[] = ["all", "project", "session"];
@@ -156,17 +170,26 @@ export default Plugin.define({
       const options = res.hits.map((hit, i) => {
         const key = String(i);
         byIndex.set(key, hit);
-        const title = hit.sessionTitle ? clip(hit.sessionTitle, 64) : "(untitled session)";
+        const title = hit.sessionTitle ? clip(hit.sessionTitle, 26) : "(untitled session)";
+        const fullStamp = formatTimestamp(hit.timestamp);
+        const compactStamp = fullStamp === "unknown" ? "" : fullStamp.slice(5);
+        const snippetText = clip(hit.snippet, 80);
+        const description =
+          snippetText && snippetText !== title
+            ? `${snippetText}${compactStamp ? ` · ${compactStamp}` : ""}`
+            : fullStamp;
+        const dirLeaf = hit.directory ? shortDirectory(hit.directory) : "";
         return {
-          title: `${title}  ·  ${formatTimestamp(hit.timestamp)}`,
+          title,
           value: key,
-          description: clip(hit.snippet, 120),
-          footer: `${formatHitTag(hit)}${hit.directory ? ` · ${clip(hit.directory, 42)}` : ""}`,
+          description,
+          footer: `${formatHitTag(hit)}${dirLeaf ? ` · ${dirLeaf}` : ""}`,
         };
       });
 
+      const matchWord = res.totalMatched === 1 ? "match" : "matches";
       const chosen = await context.ui.dialog.select<string>({
-        title: `Search: "${clip(query, 30)}" — ${res.totalMatched} matches in ${res.elapsedMs} ms (${scopeTitle(scope)})`,
+        title: `Search: "${clip(query, 30)}" — ${res.totalMatched} ${matchWord} in ${res.elapsedMs} ms (${scopeTitle(scope)})`,
         placeholder: "Filter shown results · Ctrl+F new query · Ctrl+A switch scope",
         options,
         actions: [
@@ -212,6 +235,10 @@ export default Plugin.define({
       toast(full ? "Rebuilding FTS5 index..." : "Syncing new messages...", "info");
       try {
         const res = (await rpc().sync({ full }, at())) as IndexSyncResult;
+        if (res.skippedBusy) {
+          toast("Index sync skipped: another rebuild is currently in progress.", "warning");
+          return;
+        }
         toast(
           `${full ? "Rebuilt" : "Synced"}: ${res.totalDocs.toLocaleString()} docs (${res.docsUpserted} updated) in ${res.elapsedMs} ms`,
           "success",
@@ -355,7 +382,6 @@ export default Plugin.define({
         patch.searchAllProjectsByDefault = next === "all";
       } else if (choice === "toggle-shortcut") {
         patch.replaceNativeShortcut = !s.replaceNativeShortcut;
-        cachedReplaceShortcut = patch.replaceNativeShortcut;
       } else if (choice === "toggle-tools") patch.includeTools = !s.includeTools;
       else if (choice === "toggle-reasoning") patch.includeReasoning = !s.includeReasoning;
       else if (choice === "toggle-autosync") patch.autoSync = !s.autoSync;
@@ -371,6 +397,9 @@ export default Plugin.define({
           requiresRebuild: boolean;
           sync?: IndexSyncResult;
         };
+        if (typeof res.settings?.replaceNativeShortcut === "boolean") {
+          cachedReplaceShortcut = res.settings.replaceNativeShortcut;
+        }
         if (res.requiresRebuild && res.sync) {
           toast(
             `Saved & rebuilt index (${res.sync.totalDocs.toLocaleString()} docs in ${res.sync.elapsedMs} ms)`,

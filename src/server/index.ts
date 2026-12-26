@@ -8,26 +8,72 @@ import { searchHistoryAsync } from "../core/search.ts";
 import type { HistoryFtsSettings, PartKind, SearchParams, SearchScope } from "../core/types.ts";
 import { HistoryFtsRpc, RPC_ID } from "../rpc/contract.ts";
 
-/** Process-wide store pool keyed by (sourceDb, indexDb) so multi-project setups reuse one handle. */
-const storePool = new Map<string, HistoryFtsStore>();
+/** Process-wide store pool keyed by canonical `indexDbPath` so multi-project setups reuse one handle safely. */
+const storePool = new Map<string, { store: HistoryFtsStore; normSource: string }>();
 const warmedKeys = new Set<string>();
+const warmTimers = new Set<ReturnType<typeof setTimeout>>();
+
+function normDbPath(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
 function getSharedStore(pluginOptions?: Record<string, unknown>): HistoryFtsStore {
   const sourceDbPath =
     typeof pluginOptions?.sourceDbPath === "string" && pluginOptions.sourceDbPath
-      ? pluginOptions.sourceDbPath
+      ? path.resolve(pluginOptions.sourceDbPath)
       : getSourceDbPath();
   const indexDbPath =
     typeof pluginOptions?.indexDbPath === "string" && pluginOptions.indexDbPath
-      ? pluginOptions.indexDbPath
+      ? path.resolve(pluginOptions.indexDbPath)
       : getIndexDbPath();
-  const key = `${sourceDbPath}::${indexDbPath}`;
-  let store = storePool.get(key);
-  if (!store) {
-    store = new HistoryFtsStore({ sourceDbPath, indexDbPath, pluginOptions });
-    storePool.set(key, store);
+  const settingsPath =
+    typeof pluginOptions?.settingsPath === "string" && pluginOptions.settingsPath
+      ? path.resolve(pluginOptions.settingsPath)
+      : undefined;
+
+  const indexKey = normDbPath(indexDbPath);
+  const normSource = normDbPath(sourceDbPath);
+  const existing = storePool.get(indexKey);
+  if (existing) {
+    if (existing.normSource !== normSource) {
+      throw new Error(
+        `Conflicting sourceDbPath for shared indexDbPath "${indexDbPath}": already bound to "${existing.store.sourceDbPath}", refused "${sourceDbPath}".`,
+      );
+    }
+    return existing.store;
   }
+
+  const store = new HistoryFtsStore({ sourceDbPath, indexDbPath, settingsPath, pluginOptions });
+  storePool.set(indexKey, { store, normSource });
   return store;
+}
+
+/** Close and release all pooled `HistoryFtsStore` handles and pending warmup timers in the current process. */
+export function closeAllSharedStores(): void {
+  for (const timer of warmTimers) {
+    clearTimeout(timer);
+  }
+  warmTimers.clear();
+  for (const { store } of storePool.values()) {
+    try {
+      store.close();
+    } catch {
+      // ignore
+    }
+  }
+  storePool.clear();
+  warmedKeys.clear();
+}
+
+const SCOPE_RANK: Record<SearchScope, number> = {
+  session: 0,
+  project: 1,
+  all: 2,
+};
+
+function capScope(requested: SearchScope, ceiling: SearchScope): SearchScope {
+  return SCOPE_RANK[requested] <= SCOPE_RANK[ceiling] ? requested : ceiling;
 }
 
 function hasGitRoot(dir: string): boolean {
@@ -57,50 +103,80 @@ export default Plugin.define({
     const inGit = hasGitRoot(ctx.location.directory);
 
     /**
-     * Resolve effective scope, projectIds, and sessionId once consistently across RPC and agent tool.
+     * Resolve effective scope, projectIds, and sessionId consistently across RPC and agent tool.
      * - Explicit `sessionId` or `scope === "session"` restricts strictly to that session (no conflicting projectIds).
-     * - If `defaultScope === "session"` and caller did not override `scope`/`searchAllProjects`, uses `contextSessionId`.
-     * - Explicit `searchAllProjects === true` searches everywhere; `false` restricts to current project.
+     * - For the LLM agent tool (`forAgent = true`), scope cannot escalate above `settings.defaultScope`
+     *   (or optional `pluginOptions.toolMaxScope`) so prompt injection cannot widen a restricted project/session policy.
      */
     const resolveScope = (
       input: { scope?: SearchScope; searchAllProjects?: boolean; sessionId?: string },
       contextSessionId?: string,
+      forAgent = false,
     ): { scope: SearchScope; projectIds: string[] | null; sessionId?: string } => {
       const settings = store.getSettings();
       const projectList = inGit ? [locationProjectId] : [locationProjectId, "global"];
+      const configuredDefault: SearchScope =
+        settings.defaultScope === "session"
+          ? "session"
+          : settings.defaultScope === "project" || !settings.searchAllProjectsByDefault
+            ? "project"
+            : "all";
+      const optMax = pluginOptions.toolMaxScope;
+      const agentCeiling: SearchScope =
+        optMax === "session" || optMax === "project" || optMax === "all"
+          ? capScope(configuredDefault, optMax)
+          : configuredDefault;
+
+      let effective: SearchScope;
+      let explicitSessionId: string | undefined;
 
       if (input.sessionId) {
-        return { scope: "session", projectIds: null, sessionId: input.sessionId };
-      }
-      if (input.scope === "session") {
-        return { scope: "session", projectIds: null, sessionId: contextSessionId };
-      }
-      if (input.scope === "all" || input.searchAllProjects === true) {
-        return { scope: "all", projectIds: null };
-      }
-      if (input.scope === "project" || input.searchAllProjects === false) {
-        return { scope: "project", projectIds: projectList };
+        effective = "session";
+        explicitSessionId = input.sessionId;
+      } else if (input.scope === "session") {
+        effective = "session";
+      } else if (input.scope === "all" || input.searchAllProjects === true) {
+        effective = "all";
+      } else if (input.scope === "project" || input.searchAllProjects === false) {
+        effective = "project";
+      } else {
+        effective = configuredDefault;
       }
 
-      // Inherit configured defaultScope
-      if (settings.defaultScope === "session") {
-        return { scope: "session", projectIds: null, sessionId: contextSessionId };
+      if (forAgent) {
+        effective = capScope(effective, agentCeiling);
+        if (effective === "session" && agentCeiling === "session" && contextSessionId) {
+          // When policy restricts the agent strictly to the active session, ignore arbitrary cross-session IDs.
+          explicitSessionId = contextSessionId;
+        }
       }
-      if (settings.defaultScope === "project" || !settings.searchAllProjectsByDefault) {
+
+      if (effective === "session") {
+        return {
+          scope: "session",
+          projectIds: null,
+          sessionId: explicitSessionId ?? contextSessionId,
+        };
+      }
+      if (effective === "project") {
         return { scope: "project", projectIds: projectList };
       }
       return { scope: "all", projectIds: null };
     };
 
     // Warm up the index once per server process in the background worker without blocking startup.
-    const warmKey = `${store.sourceDbPath}::${store.indexDbPath}`;
+    const warmKey = `${normDbPath(store.sourceDbPath)}::${normDbPath(store.indexDbPath)}`;
     if (!warmedKeys.has(warmKey)) {
       warmedKeys.add(warmKey);
-      setTimeout(() => {
+      const warmTimer = setTimeout(() => {
+        warmTimers.delete(warmTimer);
+        if (!storePool.has(normDbPath(store.indexDbPath))) return;
         if (store.getSettings().autoSync) {
           void store.syncIncrementalAsync().catch(() => {});
         }
       }, 250);
+      warmTimers.add(warmTimer);
+      warmTimer.unref?.();
     }
 
     await ctx.rpc.register(HistoryFtsRpc, {
@@ -168,16 +244,19 @@ export default Plugin.define({
           properties: {
             query: {
               type: "string",
+              maxLength: 1024,
               description: "Substring or regex pattern to find anywhere in conversation text.",
             },
             terms: {
               type: "array",
-              items: { type: "string" },
+              maxItems: 10,
+              items: { type: "string", maxLength: 512 },
               description:
                 "One or more terms; 2+ terms perform multi-term AND across a session (1 term searches as a single query).",
             },
             filePath: {
               type: "string",
+              maxLength: 1024,
               description: "Trace which sessions read, edited, or referenced a file path.",
             },
             scope: {
@@ -187,6 +266,7 @@ export default Plugin.define({
             },
             sessionId: {
               type: "string",
+              maxLength: 128,
               description: "Restrict search strictly to a specific session ID.",
             },
             searchAllProjects: {
@@ -201,6 +281,7 @@ export default Plugin.define({
             },
             partTypes: {
               type: "array",
+              maxItems: 10,
               items: {
                 type: "string",
                 enum: ["title", "text", "tool", "reasoning", "patch"],
@@ -221,6 +302,7 @@ export default Plugin.define({
             },
             date: {
               type: "string",
+              maxLength: 128,
               description:
                 "Date filter: 'today', 'yesterday', 'last N days/weeks/months', 'YYYY-MM-DD', 'YYYY-MM', or 'YYYY-MM-DD to YYYY-MM-DD'.",
             },
@@ -235,43 +317,47 @@ export default Plugin.define({
         },
         options: { codemode: true },
         execute: async (raw, toolCtx) => {
-          const args = (raw ?? {}) as {
-            query?: string;
-            terms?: string[];
-            filePath?: string;
-            scope?: SearchScope;
-            sessionId?: string;
-            searchAllProjects?: boolean;
-            role?: "user" | "assistant";
-            partTypes?: PartKind[];
-            regex?: boolean;
-            caseSensitive?: boolean;
-            includeReasoning?: boolean;
-            date?: string;
-            limit?: number;
-          };
-          const cleanTerms = Array.isArray(args.terms)
-            ? args.terms.map((t) => (typeof t === "string" ? t.trim() : "")).filter(Boolean)
-            : [];
-          if (!args.query?.trim() && !args.filePath?.trim() && cleanTerms.length === 0) {
-            return { content: "Error: provide 'query', 'terms', or 'filePath'." };
+          try {
+            const args = (raw ?? {}) as {
+              query?: string;
+              terms?: string[];
+              filePath?: string;
+              scope?: SearchScope;
+              sessionId?: string;
+              searchAllProjects?: boolean;
+              role?: "user" | "assistant";
+              partTypes?: PartKind[];
+              regex?: boolean;
+              caseSensitive?: boolean;
+              includeReasoning?: boolean;
+              date?: string;
+              limit?: number;
+            };
+            const cleanTerms = Array.isArray(args.terms)
+              ? args.terms.map((t) => (typeof t === "string" ? t.trim() : "")).filter(Boolean)
+              : [];
+            if (!args.query?.trim() && !args.filePath?.trim() && cleanTerms.length === 0) {
+              return { content: "Error: provide 'query', 'terms', or 'filePath'." };
+            }
+            const resolved = resolveScope(args, toolCtx?.sessionID, true);
+            const res = await searchHistoryAsync(store, {
+              ...args,
+              terms: cleanTerms.length > 0 ? cleanTerms : undefined,
+              scope: resolved.scope,
+              projectIds: resolved.projectIds,
+              sessionId: resolved.sessionId,
+            });
+            return { content: formatSearchMarkdown(res, { forAgent: true }) };
+          } catch (err) {
+            return { content: `Error: ${errMsg(err)}` };
           }
-          const resolved = resolveScope(args, toolCtx?.sessionID);
-          const res = await searchHistoryAsync(store, {
-            ...args,
-            terms: cleanTerms.length > 0 ? cleanTerms : undefined,
-            scope: resolved.scope,
-            projectIds: resolved.projectIds,
-            sessionId: resolved.sessionId,
-          });
-          return { content: formatSearchMarkdown(res) };
         },
       });
 
       editor.add({
         name: "history_settings",
         description:
-          "Inspect or update History Search (FTS5) settings and index status, or rebuild/sync the FTS5 index.",
+          "Inspect History Search (FTS5) settings and index status, or sync/rebuild the FTS5 index.",
         input: {
           type: "object",
           properties: {
@@ -290,41 +376,57 @@ export default Plugin.define({
             autoSync: { type: "boolean" },
             replaceNativeShortcut: { type: "boolean" },
             showSidebarSearch: { type: "boolean" },
+            allowAgentSettingsWrite: { type: "boolean" },
           },
           additionalProperties: false,
         },
         options: { codemode: true },
         execute: async (raw) => {
-          const args = (raw ?? {}) as Partial<HistoryFtsSettings> & {
-            action?: "stats" | "update" | "sync" | "rebuild";
-          };
-          const action = args.action ?? "stats";
-          if (action === "rebuild") {
-            const r = await store.rebuildAsync();
-            return {
-              content: `Rebuilt FTS5 index: ${r.totalDocs.toLocaleString()} docs across ${r.sessionsScanned} sessions in ${r.elapsedMs} ms.`,
+          try {
+            const args = (raw ?? {}) as Partial<HistoryFtsSettings> & {
+              action?: "stats" | "update" | "sync" | "rebuild";
             };
+            const action = args.action ?? "stats";
+            if (action === "rebuild") {
+              const r = await store.rebuildAsync();
+              return {
+                content: `Rebuilt FTS5 index: ${r.totalDocs.toLocaleString()} docs across ${r.sessionsScanned} sessions in ${r.elapsedMs} ms.`,
+              };
+            }
+            if (action === "sync") {
+              const r = await store.syncIncrementalAsync();
+              if (r.skippedBusy) {
+                return {
+                  content: `Incremental sync skipped (another index operation is currently in progress); serving ${r.totalDocs.toLocaleString()} indexed docs.`,
+                };
+              }
+              return {
+                content: `Incremental sync (${r.mode}): ${r.docsUpserted} updated, ${r.docsDeleted} deleted, ${r.totalDocs.toLocaleString()} total docs in ${r.elapsedMs} ms.`,
+              };
+            }
+            if (action === "update") {
+              if (!store.getSettings().allowAgentSettingsWrite) {
+                return {
+                  content:
+                    "Error: agent settings modification is disabled by policy (allowAgentSettingsWrite=false). Change settings via OpenCode Settings UI, TUI /history-settings, or 'opencode-history-fts config'.",
+                };
+              }
+              const { action: _a, ...patch } = args;
+              const { settings, requiresRebuild } = store.updateSettings(patch);
+              const rebuilt = requiresRebuild ? await store.rebuildAsync() : null;
+              return {
+                content: [
+                  `Updated settings: ${JSON.stringify(settings)}`,
+                  rebuilt
+                    ? `Index rebuilt automatically: ${rebuilt.totalDocs.toLocaleString()} docs in ${rebuilt.elapsedMs} ms.`
+                    : "No full rebuild needed.",
+                ].join("\n"),
+              };
+            }
+            return { content: formatStatsText(store.getStats()) };
+          } catch (err) {
+            return { content: `Error: ${errMsg(err)}` };
           }
-          if (action === "sync") {
-            const r = await store.syncIncrementalAsync();
-            return {
-              content: `Incremental sync (${r.mode}): ${r.docsUpserted} updated, ${r.docsDeleted} deleted, ${r.totalDocs.toLocaleString()} total docs in ${r.elapsedMs} ms.`,
-            };
-          }
-          if (action === "update") {
-            const { action: _a, ...patch } = args;
-            const { settings, requiresRebuild } = store.updateSettings(patch);
-            const rebuilt = requiresRebuild ? await store.rebuildAsync() : null;
-            return {
-              content: [
-                `Updated settings: ${JSON.stringify(settings)}`,
-                rebuilt
-                  ? `Index rebuilt automatically: ${rebuilt.totalDocs.toLocaleString()} docs in ${rebuilt.elapsedMs} ms.`
-                  : "No full rebuild needed.",
-              ].join("\n"),
-            };
-          }
-          return { content: formatStatsText(store.getStats()) };
         },
       });
     });

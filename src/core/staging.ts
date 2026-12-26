@@ -4,13 +4,44 @@ import path from "node:path";
 import {
   extractFromSessionMessage,
   extractFromSessionPart,
+  parseJsonObject,
   truncatePart,
   type ExtractedDoc,
   type SessionMeta,
 } from "./extract.ts";
+import { ensureSecureDir, secureChmod } from "./settings.ts";
 import type { HistoryFtsSettings, IndexSyncResult } from "./types.ts";
 
+/** Physical SQLite table layout version stored in `meta.schema_version` (`docs`, `session_sync`, `docs_fts`). */
 export const INDEX_SCHEMA_VERSION = 3;
+/** Content-signature & sync format generation embedded in `meta.fingerprint` (`v4|...`) to invalidate pre-1.0.4 indexes. */
+export const INDEX_FORMAT_VERSION = 4;
+
+export function isCorruptSqliteError(err: unknown): boolean {
+  const msg = err instanceof Error ? `${(err as { code?: string }).code ?? ""} ${err.message}` : String(err);
+  return /SQLITE_CORRUPT|SQLITE_NOTADB|SQLITE_CANTOPEN|database disk image is malformed|file is not a database|malformed database schema|vtable constructor failed: docs_fts/i.test(
+    msg,
+  );
+}
+
+export function quarantineCorruptDbFiles(dbPath: string): string {
+  const stamp = `${Date.now()}-${process.pid}`;
+  const backupBase = `${dbPath}.corrupt-${stamp}`;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const src = `${dbPath}${suffix}`;
+    if (!fs.existsSync(src)) continue;
+    try {
+      fs.renameSync(src, `${backupBase}${suffix}`);
+    } catch {
+      try {
+        fs.unlinkSync(src);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return backupBase;
+}
 
 export type SourceSchema = "v2-parts" | "v2-inline" | "v1-legacy" | "missing";
 
@@ -72,19 +103,60 @@ CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
 `;
 
 export function settingsFingerprint(s: HistoryFtsSettings): string {
-  return `v${INDEX_SCHEMA_VERSION}|r:${s.includeReasoning ? 1 : 0}|t:${s.includeTools ? 1 : 0}|m:${s.maxPartChars}`;
+  return `v${INDEX_FORMAT_VERSION}|r:${s.includeReasoning ? 1 : 0}|t:${s.includeTools ? 1 : 0}|m:${s.maxPartChars}`;
+}
+
+function tableColumnSet(db: Database, table: string): Set<string> {
+  try {
+    const cols = db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    return new Set(cols.map((c) => c.name));
+  } catch {
+    return new Set();
+  }
+}
+
+function hasAllCols(cols: Set<string>, required: readonly string[]): boolean {
+  for (const r of required) {
+    if (!cols.has(r)) return false;
+  }
+  return true;
 }
 
 export function detectSourceSchemaFromDb(src: Database | null): SourceSchema {
   if (!src) return "missing";
-  const rows = src
-    .query("SELECT name FROM sqlite_master WHERE type = 'table'")
-    .all() as Array<{ name: string }>;
+  let rows: Array<{ name: string }>;
+  try {
+    rows = src
+      .query("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name: string }>;
+  } catch {
+    return "missing";
+  }
   const names = new Set(rows.map((r) => r.name));
   if (names.has("session_v2") && names.has("session_message")) {
-    return names.has("session_part") ? "v2-parts" : "v2-inline";
+    const sCols = tableColumnSet(src, "session_v2");
+    const mCols = tableColumnSet(src, "session_message");
+    if (
+      !hasAllCols(sCols, ["id", "title", "directory", "time_created", "time_updated"]) ||
+      !hasAllCols(mCols, ["id", "session_id", "type", "time_created", "data"])
+    ) {
+      return "missing";
+    }
+    if (names.has("session_part")) {
+      const pCols = tableColumnSet(src, "session_part");
+      if (!hasAllCols(pCols, ["message_id", "session_id", "ordinal", "type", "time_created", "data"])) {
+        return "missing";
+      }
+      return "v2-parts";
+    }
+    return "v2-inline";
   }
   if (names.has("session") && names.has("message")) {
+    const sCols = tableColumnSet(src, "session");
+    const mCols = tableColumnSet(src, "message");
+    if (!hasAllCols(sCols, ["id"]) || !hasAllCols(mCols, ["id", "data"])) {
+      return "missing";
+    }
     return "v1-legacy";
   }
   return "missing";
@@ -140,13 +212,30 @@ ON CONFLICT(session_id) DO UPDATE SET
 `;
 
 export function sessionMetaSig(s: SessionMeta): string {
-  return `${s.projectId}\0${s.directory}\0${s.title}\0${s.timeUpdated}`;
+  return `${s.projectId}\0${s.directory}\0${s.title}\0${s.timeCreated}\0${s.timeUpdated}`;
+}
+
+/**
+ * Pure read-only check of `session_sync` structure — NEVER executes DDL, so failed or busy
+ * migration attempts leave existing v1.0.2 sync watermarks intact on disk.
+ */
+export function hasCurrentSessionSyncSchema(db: Database): boolean {
+  try {
+    const cols = db.query("PRAGMA table_info(session_sync)").all() as Array<{ name: string }>;
+    return (
+      cols.length === 4 &&
+      cols.some((c) => c.name === "session_id") &&
+      cols.some((c) => c.name === "meta_sig") &&
+      cols.some((c) => c.name === "msg_sig") &&
+      cols.some((c) => c.name === "part_sig")
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function ensureSessionSyncSchema(db: Database): boolean {
-  const cols = db.query("PRAGMA table_info(session_sync)").all() as Array<{ name: string }>;
-  const hasNewCols = cols.some((c) => c.name === "msg_sig") && cols.some((c) => c.name === "part_sig");
-  if (hasNewCols) return true;
+  if (hasCurrentSessionSyncSchema(db)) return true;
   db.exec(`
     DROP TABLE IF EXISTS session_sync;
     CREATE TABLE session_sync (
@@ -163,11 +252,15 @@ const MASK64 = 0xffffffffffffffffn;
 const MIX_ROWID = 0x9e3779b97f4a7c15n;
 const MIX_ORD = 0xbf58476d1ce4e5b9n;
 const MIX_UPD = 0x94d049bb133111ebn;
+const MIX_CRT = 0xd6e8feb86659fd93n;
+const MIX_KEY = 0xa0761d6478bd642fn;
 
 /**
  * Stream a V2 source table once (no GROUP BY sort) and compute a 128-bit Wyhash content signature
- * per session covering rowid, type, timestamp, and every single byte of `data`.
- * Catches equal-length/same-timestamp edits, deletes, moves, and part-kind changes with zero blind spots.
+ * per session covering rowid, primary/parent ID (`id` / `message_id`), ordinal, type, BOTH `time_created`
+ * and `time_updated`, and every single byte of `data`.
+ * Catches equal-length/same-timestamp edits, date-only edits, ID/parent reassignments, deletes, moves,
+ * and part-kind changes with zero blind spots.
  */
 export function collectV2TableSignatures(
   src: Database,
@@ -176,24 +269,29 @@ export function collectV2TableSignatures(
   const acc = new Map<string, { count: number; sum: bigint; xor: bigint }>();
   const sql =
     table === "session_message"
-      ? `SELECT session_id, rowid, type, COALESCE(time_updated, time_created, 0) AS u, CAST(data AS BLOB) AS b FROM session_message`
-      : `SELECT session_id, rowid, ordinal, type, COALESCE(time_updated, time_created, 0) AS u, CAST(data AS BLOB) AS b FROM session_part`;
+      ? `SELECT session_id, rowid, id AS k, type, COALESCE(time_created, 0) AS c, COALESCE(time_updated, 0) AS u, CAST(data AS BLOB) AS b FROM session_message`
+      : `SELECT session_id, rowid, message_id AS k, ordinal, type, COALESCE(time_created, 0) AS c, COALESCE(time_updated, 0) AS u, CAST(data AS BLOB) AS b FROM session_part`;
   const stmt = src.prepare(sql);
   try {
     for (const r of stmt.iterate() as Iterable<{
       session_id: string;
       rowid: number;
+      k: string | null;
       ordinal?: number;
       type: string | null;
+      c: number;
       u: number;
       b: Uint8Array | null;
     }>) {
       const dataHash = r.b ? BigInt(Bun.hash(r.b)) : 0n;
       const typeHash = r.type ? BigInt(Bun.hash(r.type)) : 0n;
+      const keyHash = r.k ? ((BigInt(Bun.hash(r.k)) * MIX_KEY) & MASK64) : 0n;
       const rowHash =
         (dataHash ^
+          keyHash ^
           ((BigInt(r.rowid) * MIX_ROWID) & MASK64) ^
           ((BigInt(r.ordinal ?? 0) * MIX_ORD) & MASK64) ^
+          ((BigInt(r.c) * MIX_CRT) & MASK64) ^
           ((BigInt(r.u) * MIX_UPD) & MASK64) ^
           typeHash) &
         MASK64;
@@ -293,7 +391,7 @@ export function buildStagingIndex(input: {
   const t0 = performance.now();
   const { sourceDbPath, stagingDbPath, settings } = input;
 
-  fs.mkdirSync(path.dirname(stagingDbPath), { recursive: true });
+  ensureSecureDir(path.dirname(stagingDbPath));
   for (const suffix of ["", "-wal", "-shm"]) {
     try {
       fs.unlinkSync(`${stagingDbPath}${suffix}`);
@@ -303,6 +401,7 @@ export function buildStagingIndex(input: {
   }
 
   const idx = new Database(stagingDbPath);
+  secureChmod(stagingDbPath, 0o600);
   let src: Database | null = null;
   const stmtsToFinalize: Array<{ finalize(): void }> = [];
   const track = <T extends { finalize(): void }>(stmt: T): T => {
@@ -379,6 +478,7 @@ export function buildStagingIndex(input: {
       const identity = computeSourceIdentity(src, sourceDbPath, schema);
 
     setMeta(idx, "schema_version", String(INDEX_SCHEMA_VERSION));
+    setMeta(idx, "format_version", String(INDEX_FORMAT_VERSION));
     setMeta(idx, "fingerprint", settingsFingerprint(settings));
     setMeta(idx, "source_schema", schema);
     setMeta(idx, "source_identity", identity);
@@ -389,11 +489,25 @@ export function buildStagingIndex(input: {
         message_id, role, part_type, tool_name, ts, content
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(doc_key) DO UPDATE SET
-        session_title = excluded.session_title,
+        session_id = excluded.session_id,
+        project_id = excluded.project_id,
         directory = excluded.directory,
+        session_title = excluded.session_title,
+        message_id = excluded.message_id,
+        role = excluded.role,
+        part_type = excluded.part_type,
+        tool_name = excluded.tool_name,
         ts = excluded.ts,
         content = excluded.content
     `));
+
+    let jsonRowsTotal = 0;
+    let jsonRowsInvalid = 0;
+    const trackJsonValidity = (raw: string | null | undefined) => {
+      if (typeof raw !== "string" || !raw.trim()) return;
+      jsonRowsTotal++;
+      if (!parseJsonObject(raw)) jsonRowsInvalid++;
+    };
 
     const putDoc = (doc: ExtractedDoc): number =>
       upsert.run(
@@ -507,6 +621,7 @@ export function buildStagingIndex(input: {
           if (r.rowid > maxMsgRowId) maxMsgRowId = r.rowid;
           const session = sessions.get(r.session_id);
           if (!session) continue;
+          trackJsonValidity(r.data);
           for (const d of extractFromSessionMessage(r, session, settings)) {
             docsUpserted += putDoc(d);
           }
@@ -546,6 +661,7 @@ export function buildStagingIndex(input: {
             if (r.rowid > maxPartRowId) maxPartRowId = r.rowid;
             const session = sessions.get(r.session_id);
             if (!session) continue;
+            trackJsonValidity(r.data);
             const doc = extractFromSessionPart(r, session, settings);
             if (doc) docsUpserted += putDoc(doc);
           }
@@ -713,6 +829,9 @@ export function buildStagingIndex(input: {
     setMeta(idx, "last_part_count", String(partCount));
     setMeta(idx, "last_part_updated", String(maxPartUpdated));
     if (v1Sig) setMeta(idx, "v1_sig", v1Sig);
+    if (jsonRowsTotal >= 10 && jsonRowsInvalid > jsonRowsTotal * 0.5) {
+      setMeta(idx, "parse_warning", `${jsonRowsInvalid}/${jsonRowsTotal} rows had invalid JSON data`);
+    }
     setMeta(idx, "last_synced_at", String(Date.now()));
     idx.exec("COMMIT;");
 
@@ -754,70 +873,87 @@ export function buildStagingIndex(input: {
  * transaction so concurrent WAL readers only ever see old or new complete snapshots.
  */
 export function publishStagingViaWal(stagingDbPath: string, indexDbPath: string): void {
-  fs.mkdirSync(path.dirname(indexDbPath), { recursive: true });
-  const live = new Database(indexDbPath);
-  try {
-    live.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 10000;
-      PRAGMA temp_store = MEMORY;
-      ${TABLES_DDL}
-      ${TRIGGERS_DDL}
-    `);
-    const escapedPath = stagingDbPath.replace(/'/g, "''");
-    live.exec(`ATTACH DATABASE '${escapedPath}' AS stg;`);
+  ensureSecureDir(path.dirname(indexDbPath));
+  const publishOnce = () => {
+    const live = new Database(indexDbPath);
+    secureChmod(indexDbPath, 0o600);
     try {
-      live.exec("BEGIN IMMEDIATE;");
+      live.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 10000;
+        PRAGMA temp_store = MEMORY;
+        ${TABLES_DDL}
+        ${TRIGGERS_DDL}
+      `);
+      live.run("ATTACH DATABASE ? AS stg", [stagingDbPath]);
       try {
-        live.exec(`
-          DROP TRIGGER IF EXISTS docs_ai;
-          DROP TRIGGER IF EXISTS docs_ad;
-          DROP TRIGGER IF EXISTS docs_au;
-        `);
-        live.exec("DELETE FROM docs;");
-        live.exec(`
-          INSERT INTO docs(
-            id, doc_key, session_id, project_id, directory, session_title,
-            message_id, role, part_type, tool_name, ts, content
-          )
-          SELECT
-            id, doc_key, session_id, project_id, directory, session_title,
-            message_id, role, part_type, tool_name, ts, content
-          FROM stg.docs;
-        `);
-        live.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild');");
-        live.exec(TRIGGERS_DDL);
-        ensureSessionSyncSchema(live);
-        live.exec("DELETE FROM session_sync;");
-        live.exec(`
-          INSERT INTO session_sync(session_id, meta_sig, msg_sig, part_sig)
-          SELECT session_id, meta_sig, msg_sig, part_sig FROM stg.session_sync;
-        `);
-        live.exec("DELETE FROM meta;");
-        live.exec("INSERT INTO meta(key, value) SELECT key, value FROM stg.meta;");
-        live.exec("COMMIT;");
-      } catch (err) {
-        live.exec("ROLLBACK;");
-        throw err;
+        live.exec("BEGIN IMMEDIATE;");
+        try {
+          live.exec(`
+            DROP TRIGGER IF EXISTS docs_ai;
+            DROP TRIGGER IF EXISTS docs_ad;
+            DROP TRIGGER IF EXISTS docs_au;
+          `);
+          live.exec("DELETE FROM docs;");
+          live.exec(`
+            INSERT INTO docs(
+              id, doc_key, session_id, project_id, directory, session_title,
+              message_id, role, part_type, tool_name, ts, content
+            )
+            SELECT
+              id, doc_key, session_id, project_id, directory, session_title,
+              message_id, role, part_type, tool_name, ts, content
+            FROM stg.docs;
+          `);
+          live.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild');");
+          live.exec(TRIGGERS_DDL);
+          ensureSessionSyncSchema(live);
+          live.exec("DELETE FROM session_sync;");
+          live.exec(`
+            INSERT INTO session_sync(session_id, meta_sig, msg_sig, part_sig)
+            SELECT session_id, meta_sig, msg_sig, part_sig FROM stg.session_sync;
+          `);
+          live.exec("DELETE FROM meta;");
+          live.exec("INSERT INTO meta(key, value) SELECT key, value FROM stg.meta;");
+          live.exec("COMMIT;");
+        } catch (err) {
+          try {
+            live.exec("ROLLBACK;");
+          } catch {
+            // preserve original error
+          }
+          throw err;
+        }
+      } finally {
+        try {
+          live.exec("DETACH DATABASE stg;");
+        } catch {
+          // ignore
+        }
       }
     } finally {
       try {
-        live.exec("DETACH DATABASE stg;");
+        live.close(true);
       } catch {
-        // ignore
+        try {
+          live.close(false);
+        } catch {
+          // ignore
+        }
       }
+    }
+  };
+
+  try {
+    try {
+      publishOnce();
+    } catch (err) {
+      if (!isCorruptSqliteError(err)) throw err;
+      quarantineCorruptDbFiles(indexDbPath);
+      publishOnce();
     }
   } finally {
-    try {
-      live.close(true);
-    } catch {
-      try {
-        live.close(false);
-      } catch {
-        // ignore
-      }
-    }
     for (const suffix of ["", "-wal", "-shm"]) {
       try {
         fs.unlinkSync(`${stagingDbPath}${suffix}`);

@@ -21,9 +21,277 @@ interface DocRow {
   content: string;
 }
 
-/** Count Unicode code points (not UTF-16 code units — SQLite FTS5 trigram operates on code points). */
+/** Count Unicode code points without array allocation (SQLite FTS5 trigram operates on code points). */
 export function unicodeLen(s: string): number {
-  return Array.from(s).length;
+  let count = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const low = s.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) i++;
+    }
+    count++;
+  }
+  return count;
+}
+
+export const MAX_REGEX_PATTERN_LENGTH = 256;
+export const MAX_QUERY_LENGTH = 1024;
+export const MAX_DATE_LENGTH = 128;
+export const MAX_SESSION_ID_LENGTH = 128;
+export const MAX_TERMS_COUNT = 10;
+export const MAX_TERM_LENGTH = 512;
+const REGEX_TIME_BUDGET_MS = 2000;
+const SQLITE_IN_CHUNK_SIZE = 500;
+
+/**
+ * Parse quantifier starting at `pos` (`*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}` + optional lazy `?`).
+ * Returns `null` if `pattern[pos]` is NOT a valid regex quantifier.
+ */
+function readQuantifier(
+  pattern: string,
+  pos: number,
+): { len: number; repeats: boolean; maxBound: number } | null {
+  const ch = pattern[pos];
+  if (ch === "+" || ch === "*") {
+    const lazy = pattern[pos + 1] === "?" ? 1 : 0;
+    return { len: 1 + lazy, repeats: true, maxBound: Infinity };
+  }
+  if (ch === "?") {
+    const lazy = pattern[pos + 1] === "?" ? 1 : 0;
+    return { len: 1 + lazy, repeats: false, maxBound: 1 };
+  }
+  if (ch === "{") {
+    const m = pattern.slice(pos).match(/^\{(\d+)(?:,(\d*))?\}(\?)?/);
+    if (!m) return null;
+    const min = Number(m[1]);
+    const hasComma = m[0].includes(",");
+    const max = !hasComma ? min : m[2] === "" || m[2] === undefined ? Infinity : Number(m[2]);
+    return { len: m[0].length, repeats: max > 1, maxBound: max };
+  }
+  return null;
+}
+
+/**
+ * Compile and validate a user regex pattern, rejecting overly long patterns, huge bounded repetitions,
+ * and catastrophic backtracking constructs (nested repeating quantifiers `(a+)+`, `([a-z]+)*` and
+ * repeating overlapping/ambiguous alternations `(a|aa)+`, `(.|a)+`, `(a|)+`).
+ */
+export function validateSafeRegex(pattern: string, flags: string): RegExp {
+  if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+    throw new Error(
+      `Invalid regex: pattern length (${pattern.length}) exceeds maximum of ${MAX_REGEX_PATTERN_LENGTH} characters.`,
+    );
+  }
+  const caseInsensitive = flags.includes("i");
+
+  interface GroupFrame {
+    hasInnerRepeat: boolean;
+    branchCount: number;
+    branchStarts: Set<string>;
+    hasAmbiguousBranch: boolean;
+    curBranchTokens: number;
+    curBranchFirst: string | null;
+  }
+
+  const stack: GroupFrame[] = [];
+  const makeFrame = (): GroupFrame => ({
+    hasInnerRepeat: false,
+    branchCount: 1,
+    branchStarts: new Set<string>(),
+    hasAmbiguousBranch: false,
+    curBranchTokens: 0,
+    curBranchFirst: null,
+  });
+
+  const sealBranch = (f: GroupFrame) => {
+    if (f.curBranchTokens === 0 || f.curBranchFirst === null || f.curBranchFirst === "*") {
+      f.hasAmbiguousBranch = true;
+    } else if (f.branchStarts.has(f.curBranchFirst)) {
+      f.hasAmbiguousBranch = true;
+    } else {
+      f.branchStarts.add(f.curBranchFirst);
+    }
+  };
+
+  const recordToken = (firstKind: string) => {
+    const top = stack[stack.length - 1];
+    if (!top) return;
+    if (top.curBranchTokens === 0) {
+      top.curBranchFirst = firstKind;
+    }
+    top.curBranchTokens++;
+  };
+
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+
+    if (inClass) {
+      if (ch === "\\") {
+        i++;
+      } else if (ch === "]") {
+        inClass = false;
+        const q = readQuantifier(pattern, i + 1);
+        if (q) {
+          if (Number.isFinite(q.maxBound) && q.maxBound > 100) {
+            throw new Error(`Unsafe regex quantifier bound (${q.maxBound} > 100).`);
+          }
+          if (q.repeats && stack.length > 0) {
+            stack[stack.length - 1].hasInnerRepeat = true;
+          }
+          i += q.len;
+        }
+      }
+      continue;
+    }
+
+    if (ch === "\\") {
+      const next = pattern[i + 1] ?? "";
+      let adv = 1;
+      let tokenKey = "*";
+      if ("dDsSwWpPbB".includes(next)) {
+        tokenKey = "*";
+        if ((next === "p" || next === "P") && pattern[i + 2] === "{") {
+          const close = pattern.indexOf("}", i + 3);
+          if (close >= 0) adv = close - i;
+        }
+      } else if (next === "x" && /^[0-9a-fA-F]{2}/.test(pattern.slice(i + 2, i + 4))) {
+        const lit = String.fromCharCode(parseInt(pattern.slice(i + 2, i + 4), 16));
+        tokenKey = caseInsensitive ? lit.toLowerCase() : lit;
+        adv = 3;
+      } else if (next === "u") {
+        if (pattern[i + 2] === "{") {
+          const close = pattern.indexOf("}", i + 3);
+          if (close >= 0) adv = close - i;
+        } else if (/^[0-9a-fA-F]{4}/.test(pattern.slice(i + 2, i + 6))) {
+          const lit = String.fromCharCode(parseInt(pattern.slice(i + 2, i + 6), 16));
+          tokenKey = caseInsensitive ? lit.toLowerCase() : lit;
+          adv = 5;
+        }
+      } else if (next === "k" && pattern[i + 2] === "<") {
+        const close = pattern.indexOf(">", i + 3);
+        if (close >= 0) adv = close - i;
+      } else if (next >= "0" && next <= "9") {
+        while (i + adv + 1 < pattern.length && pattern[i + adv + 1] >= "0" && pattern[i + adv + 1] <= "9") {
+          adv++;
+        }
+      } else if (next) {
+        tokenKey = caseInsensitive ? next.toLowerCase() : next;
+      }
+
+      if (next !== "b" && next !== "B") {
+        recordToken(tokenKey);
+      }
+      i += adv;
+      const q = readQuantifier(pattern, i + 1);
+      if (q) {
+        if (Number.isFinite(q.maxBound) && q.maxBound > 100) {
+          throw new Error(`Unsafe regex quantifier bound (${q.maxBound} > 100).`);
+        }
+        if (q.repeats && stack.length > 0) {
+          stack[stack.length - 1].hasInnerRepeat = true;
+        }
+        i += q.len;
+      }
+      continue;
+    }
+
+    if (ch === "[") {
+      inClass = true;
+      recordToken("*");
+      continue;
+    }
+
+    if (ch === "(") {
+      recordToken("*");
+      stack.push(makeFrame());
+      if (pattern[i + 1] === "?") {
+        if (pattern[i + 2] === ":" || pattern[i + 2] === "=" || pattern[i + 2] === "!") {
+          i += 2;
+        } else if (pattern[i + 2] === "<" && (pattern[i + 3] === "=" || pattern[i + 3] === "!")) {
+          i += 3;
+        } else if (pattern[i + 2] === "<") {
+          const close = pattern.indexOf(">", i + 3);
+          if (close >= 0) i = close;
+        }
+      }
+      continue;
+    }
+
+    if (ch === "|") {
+      const top = stack[stack.length - 1];
+      if (top) {
+        sealBranch(top);
+        top.branchCount++;
+        top.curBranchTokens = 0;
+        top.curBranchFirst = null;
+      }
+      continue;
+    }
+
+    if (ch === ")") {
+      const closed = stack.pop();
+      if (closed) {
+        sealBranch(closed);
+        const q = readQuantifier(pattern, i + 1);
+        if (q) {
+          if (Number.isFinite(q.maxBound) && q.maxBound > 100) {
+            throw new Error(`Unsafe regex quantifier bound (${q.maxBound} > 100).`);
+          }
+          if (q.repeats) {
+            if (closed.hasInnerRepeat) {
+              throw new Error(
+                "Unsafe regex rejected: nested repeating quantifiers can cause catastrophic backtracking.",
+              );
+            }
+            if (closed.branchCount >= 2 && closed.hasAmbiguousBranch) {
+              throw new Error(
+                "Unsafe regex rejected: quantified overlapping alternation can cause catastrophic backtracking.",
+              );
+            }
+            if (stack.length > 0) {
+              stack[stack.length - 1].hasInnerRepeat = true;
+            }
+          }
+          i += q.len;
+        } else if (closed.hasInnerRepeat && stack.length > 0) {
+          stack[stack.length - 1].hasInnerRepeat = true;
+        }
+      }
+      continue;
+    }
+
+    if (ch === "^" || ch === "$") {
+      continue;
+    }
+
+    const qDirect = readQuantifier(pattern, i);
+    if (qDirect) {
+      if (Number.isFinite(qDirect.maxBound) && qDirect.maxBound > 100) {
+        throw new Error(`Unsafe regex quantifier bound (${qDirect.maxBound} > 100).`);
+      }
+      if (qDirect.repeats && stack.length > 0) {
+        stack[stack.length - 1].hasInnerRepeat = true;
+      }
+      i += qDirect.len - 1;
+      continue;
+    }
+
+    recordToken(ch === "." ? "*" : caseInsensitive ? ch.toLowerCase() : ch);
+    const qAfter = readQuantifier(pattern, i + 1);
+    if (qAfter) {
+      if (Number.isFinite(qAfter.maxBound) && qAfter.maxBound > 100) {
+        throw new Error(`Unsafe regex quantifier bound (${qAfter.maxBound} > 100).`);
+      }
+      if (qAfter.repeats && stack.length > 0) {
+        stack[stack.length - 1].hasInnerRepeat = true;
+      }
+      i += qAfter.len;
+    }
+  }
+
+  return new RegExp(pattern, flags);
 }
 
 function parseCalendarDate(ymd: string): { year: number; month: number; day: number } | null {
@@ -207,12 +475,21 @@ export function extractGuaranteedLiteral(pattern: string): string | null {
 
     if (ch === "{") {
       flush();
-      const close = pattern.indexOf("}", i + 1);
-      if (close >= 0) i = close;
+      // Only skip `{...}` when it is a syntactically valid `{m}`, `{m,}`, or `{m,n}` quantifier!
+      // Otherwise JS RegExp treats `{` literally and inner `|` / metacharacters remain active at top level.
+      const qm = pattern.slice(i).match(/^\{\d+(?:,\d*)?\}/);
+      if (qm) {
+        i += qm[0].length - 1;
+      }
       continue;
     }
 
-    // Check if THIS literal character (or surrogate pair) is followed by an optional quantifier (?, *, {0...)
+    if (ch === "}") {
+      flush();
+      continue;
+    }
+
+    // Check if THIS literal character (or surrogate pair) is followed by an optional quantifier (?, *, {0}, {0,n})
     const cp = pattern.codePointAt(i)!;
     const charLen = cp > 0xffff ? 2 : 1;
     const nextIdx = i + charLen;
@@ -220,7 +497,7 @@ export function extractGuaranteedLiteral(pattern: string): string | null {
     const isOptional =
       after === "?" ||
       after === "*" ||
-      (after === "{" && /^\{0+(?:,|\})/.test(pattern.slice(nextIdx)));
+      (after === "{" && /^\{0+(?:,\d*)?\}/.test(pattern.slice(nextIdx)));
 
     if (isOptional) {
       flush();
@@ -353,6 +630,26 @@ function executeQueryOnIndex(
   const snippetChars = settings.snippetChars;
   const indexedDocs = (db.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
 
+  // Validate input bounds against resource exhaustion.
+  if (params.query && params.query.length > MAX_QUERY_LENGTH) {
+    throw new Error(`Query exceeds maximum length of ${MAX_QUERY_LENGTH} characters.`);
+  }
+  if (params.filePath && params.filePath.length > MAX_QUERY_LENGTH) {
+    throw new Error(`filePath exceeds maximum length of ${MAX_QUERY_LENGTH} characters.`);
+  }
+  if (params.date && params.date.length > MAX_DATE_LENGTH) {
+    throw new Error(`date filter exceeds maximum length of ${MAX_DATE_LENGTH} characters.`);
+  }
+  if (params.sessionId && params.sessionId.length > MAX_SESSION_ID_LENGTH) {
+    throw new Error(`sessionId exceeds maximum length of ${MAX_SESSION_ID_LENGTH} characters.`);
+  }
+  if (params.terms && params.terms.length > MAX_TERMS_COUNT) {
+    throw new Error(`terms exceeds maximum of ${MAX_TERMS_COUNT} items.`);
+  }
+  if (params.terms?.some((t) => t.length > MAX_TERM_LENGTH)) {
+    throw new Error(`Each term in terms must be at most ${MAX_TERM_LENGTH} characters.`);
+  }
+
   // Validate non-empty date filter explicitly.
   if (params.date?.trim() && parseDateRange(params.date) === null) {
     throw new Error(`Invalid date filter "${params.date}".`);
@@ -371,8 +668,12 @@ function executeQueryOnIndex(
     };
   }
 
+  const dedupedPartTypes =
+    params.partTypes && params.partTypes.length > 0 ? [...new Set(params.partTypes)] : undefined;
+
   const effectiveParams: SearchParams = {
     ...params,
+    partTypes: dedupedPartTypes,
     includeReasoning: params.includeReasoning ?? settings.includeReasoning,
   };
 
@@ -634,7 +935,7 @@ function runRegexQuery(
   indexedDocs: number,
   t0: number,
 ): SearchResponse {
-  const re = new RegExp(pattern, params.caseSensitive ? "" : "i");
+  const re = validateSafeRegex(pattern, params.caseSensitive ? "" : "i");
   const { clauses, binds } = buildFilterClauses(params, "d");
   const anchor = extractGuaranteedLiteral(pattern);
 
@@ -657,11 +958,18 @@ function runRegexQuery(
 
   const hits: SearchHit[] = [];
   let total = 0;
+  let scanned = 0;
+  const regexStart = performance.now();
   try {
     const rows = (
       anchor ? stmt.iterate(toFtsPhrase(anchor), ...binds) : stmt.iterate(...binds)
     ) as Iterable<DocRow>;
     for (const r of rows) {
+      if ((++scanned & 63) === 0 && performance.now() - regexStart > REGEX_TIME_BUDGET_MS) {
+        throw new Error(
+          `Regex search exceeded ${REGEX_TIME_BUDGET_MS} ms time budget; refine the pattern or use substring search.`,
+        );
+      }
       if (!re.test(r.content)) continue;
       total++;
       if (hits.length < limit) {
@@ -814,25 +1122,49 @@ function runMultiTermQuery(
     };
   }
 
-  const sids = [...candidateSessions];
-  const ph = sids.map(() => "?").join(", ");
-  const sessionRows = db
-    .query(
-      `SELECT d.session_id, d.project_id, d.directory, d.session_title,
-              MAX(d.ts) AS latest_ts
-       FROM docs d
-       WHERE d.session_id IN (${ph}) ${whereAnd}
-       GROUP BY d.session_id
-       ORDER BY latest_ts DESC
-       LIMIT ?`,
-    )
-    .all(...sids, ...binds, limit) as Array<{
+  type SessionSummaryRow = {
     session_id: string;
     project_id: string;
     directory: string;
     session_title: string;
     latest_ts: number;
-  }>;
+  };
+  const sids = [...candidateSessions];
+  let sessionRows: SessionSummaryRow[];
+  if (sids.length <= SQLITE_IN_CHUNK_SIZE) {
+    const ph = sids.map(() => "?").join(", ");
+    sessionRows = db
+      .query(
+        `SELECT d.session_id, d.project_id, d.directory, d.session_title,
+                MAX(d.ts) AS latest_ts
+         FROM docs d
+         WHERE d.session_id IN (${ph}) ${whereAnd}
+         GROUP BY d.session_id
+         ORDER BY latest_ts DESC
+         LIMIT ?`,
+      )
+      .all(...sids, ...binds, limit) as SessionSummaryRow[];
+  } else {
+    const merged: SessionSummaryRow[] = [];
+    for (let offset = 0; offset < sids.length; offset += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = sids.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+      const ph = chunk.map(() => "?").join(", ");
+      const partRows = db
+        .query(
+          `SELECT d.session_id, d.project_id, d.directory, d.session_title,
+                  MAX(d.ts) AS latest_ts
+           FROM docs d
+           WHERE d.session_id IN (${ph}) ${whereAnd}
+           GROUP BY d.session_id
+           ORDER BY latest_ts DESC
+           LIMIT ?`,
+        )
+        .all(...chunk, ...binds, limit) as SessionSummaryRow[];
+      merged.push(...partRows);
+    }
+    merged.sort((a, b) => b.latest_ts - a.latest_ts);
+    sessionRows = merged.slice(0, limit);
+  }
 
   const hits: SearchHit[] = [];
   const perTermBudget = Math.max(20, Math.floor(snippetChars / Math.min(terms.length, 3)));

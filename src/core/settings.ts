@@ -14,7 +14,68 @@ export const VALID_SETTING_KEYS: ReadonlySet<string> = new Set<keyof HistoryFtsS
   "autoSync",
   "replaceNativeShortcut",
   "showSidebarSearch",
+  "allowAgentSettingsWrite",
 ]);
+
+/** Strip leading UTF-8 BOM (`\uFEFF`) if present. */
+export function stripBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+/** Apply POSIX file/directory permission mode cleanly (no-op on Windows). */
+export function secureChmod(targetPath: string, mode: number): void {
+  if (process.platform === "win32") return;
+  try {
+    fs.chmodSync(targetPath, mode);
+  } catch {
+    // ignore
+  }
+}
+
+/** Create directory recursively with POSIX `0o700` permissions. */
+export function ensureSecureDir(dirPath: string): void {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  secureChmod(dirPath, 0o700);
+}
+
+/**
+ * Crash-safe atomic file replacement with random `.tmp` suffix, automatic `.tmp` cleanup on failure,
+ * POSIX `0o600` permissions, and Windows `EBUSY`/`EPERM`/`EACCES` retry backoff.
+ */
+export function atomicWriteFile(filePath: string, content: string): void {
+  ensureSecureDir(path.dirname(filePath));
+  const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  const tmp = `${filePath}.${suffix}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+    secureChmod(tmp, 0o600);
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmp, filePath);
+        secureChmod(filePath, 0o600);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const code = (err as { code?: string } | null)?.code;
+        if (code !== "EBUSY" && code !== "EPERM" && code !== "EACCES") {
+          throw err;
+        }
+        if (attempt < 3) {
+          Bun.sleepSync(15 * (attempt + 1));
+        }
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
 
 function asScope(val: unknown, fallback: SearchScope): SearchScope {
   if (val === "all" || val === "project" || val === "session") return val;
@@ -64,6 +125,7 @@ export function normalizeSettings(
     autoSync: asBool(r.autoSync, base.autoSync),
     replaceNativeShortcut: asBool(r.replaceNativeShortcut, base.replaceNativeShortcut),
     showSidebarSearch: asBool(r.showSidebarSearch, base.showSidebarSearch),
+    allowAgentSettingsWrite: asBool(r.allowAgentSettingsWrite, base.allowAgentSettingsWrite),
   };
 }
 
@@ -74,7 +136,7 @@ export function loadSettings(
   let fileRaw: Record<string, unknown> = {};
   try {
     if (fs.existsSync(filePath)) {
-      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      const parsed = JSON.parse(stripBom(fs.readFileSync(filePath, "utf8")));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         fileRaw = parsed as Record<string, unknown>;
       }
@@ -100,9 +162,6 @@ export function saveSettings(
     prev.includeTools !== next.includeTools ||
     prev.maxPartChars !== next.maxPartChars;
 
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  fs.renameSync(tmp, filePath);
+  atomicWriteFile(filePath, `${JSON.stringify(next, null, 2)}\n`);
   return { settings: next, requiresRebuild };
 }

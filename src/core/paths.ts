@@ -44,3 +44,9 @@ export function getGlobalOpencodeConfigPath(): string {
   if (fs.existsSync(jsonc)) return jsonc;
   return path.join(dir, "opencode.json");
 }
+
+/** Return both candidate global OpenCode config paths in precedence order (`opencode.jsonc`, `opencode.json`). */
+export function getAllGlobalOpencodeConfigPaths(): [string, string] {
+  const dir = getConfigDir();
+  return [path.join(dir, "opencode.jsonc"), path.join(dir, "opencode.json")];
+}

@@ -2,6 +2,8 @@ export type PartKind = "title" | "text" | "tool" | "reasoning" | "patch";
 export type RoleKind = "user" | "assistant" | "title";
 export type SearchScope = "all" | "project" | "session";
 
+export const RPC_PROTOCOL_VERSION = 1;
+
 export interface HistoryFtsSettings {
   /** Index assistant reasoning / thinking blocks (can add noise). */
   includeReasoning: boolean;
@@ -23,6 +25,8 @@ export interface HistoryFtsSettings {
   replaceNativeShortcut: boolean;
   /** Show an optional search bar button in OpenCode Desktop's sidebar.header slot (off by default to avoid duplicating native UI). */
   showSidebarSearch: boolean;
+  /** Allow LLM agent tool `history_settings` to mutate persistent settings (disabled by default to block prompt injection). */
+  allowAgentSettingsWrite: boolean;
 }
 
 export const DEFAULT_SETTINGS: HistoryFtsSettings = {
@@ -36,6 +40,7 @@ export const DEFAULT_SETTINGS: HistoryFtsSettings = {
   autoSync: true,
   replaceNativeShortcut: true,
   showSidebarSearch: false,
+  allowAgentSettingsWrite: false,
 };
 
 export interface SearchParams {
@@ -81,6 +86,7 @@ export interface SearchResponse {
 }
 
 export interface IndexStats {
+  protocolVersion: number;
   sourceDbPath: string;
   sourceDbExists: boolean;
   sourceDbBytes: number;
@@ -102,4 +108,5 @@ export interface IndexSyncResult {
   docsDeleted: number;
   elapsedMs: number;
   totalDocs: number;
+  skippedBusy?: boolean;
 }

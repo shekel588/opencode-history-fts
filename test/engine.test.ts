@@ -470,7 +470,7 @@ describe("HistoryFtsStore & searchHistory", () => {
     expect(searchHistory(store, { query: "legacyMarker777" }).hits.length).toBe(1);
     expect(searchHistory(store, { query: "ConcurrentRenameX" }).hits.length).toBe(1);
 
-    // 2. Move message between sessions (earlier <- later) must not lose the moved doc
+    // 2. Move message between sessions in BOTH directions (later -> earlier, then earlier -> later)
     const ts = Date.now() + 20000;
     srcDb.exec(`
       BEGIN;
@@ -483,6 +483,19 @@ describe("HistoryFtsStore & searchHistory", () => {
     const movedHit = searchHistory(store, { query: "legacyMarker777" });
     expect(movedHit.hits.length).toBe(1);
     expect(movedHit.hits[0].sessionId).toBe("ses_v26");
+
+    const tsBack = ts + 1000;
+    srcDb.exec(`
+      BEGIN;
+      UPDATE session_message SET session_id = 'ses_legacy', seq = 1, time_updated = ${tsBack} WHERE id = 'msg_leg1';
+      UPDATE session_v2 SET time_updated = ${tsBack};
+      COMMIT;
+    `);
+    const sBack = store.syncIncremental();
+    expect(sBack.mode).toBe("incremental");
+    const movedBackHit = searchHistory(store, { query: "legacyMarker777" });
+    expect(movedBackHit.hits.length).toBe(1);
+    expect(movedBackHit.hits[0].sessionId).toBe("ses_legacy");
 
     // 3. Regex octal escape (\154 = 'l') and multi-digit backreference (\10)
     expect(searchHistory(store, { query: "\\154egacyMarker777", regex: true }).hits.length).toBe(1);
@@ -508,5 +521,278 @@ describe("HistoryFtsStore & searchHistory", () => {
     expect(fs.existsSync(`${indexDbPath}.lock`)).toBe(false);
     const recovered = await store.rebuildAsync();
     expect(recovered.mode).toBe("full");
+  });
+
+  test("v1.0.4 P1: interrupted v1.0.2 -> v1.0.4 migration under busy lock or Worker failure preserves session_sync and purges deleted sessions on retry", async () => {
+    store.rebuild();
+    // Simulate a v1.0.2 index on disk (12-column session_sync + v3|... fingerprint)
+    const idx = store.openIndexDb();
+    idx.exec(`
+      DROP TABLE session_sync;
+      CREATE TABLE session_sync (
+        session_id TEXT PRIMARY KEY,
+        meta_sig TEXT NOT NULL,
+        msg_count INTEGER NOT NULL DEFAULT 0,
+        msg_max_rowid INTEGER NOT NULL DEFAULT 0,
+        msg_sum_rowid INTEGER NOT NULL DEFAULT 0,
+        msg_sum_upd INTEGER NOT NULL DEFAULT 0,
+        msg_sum_bytes INTEGER NOT NULL DEFAULT 0,
+        part_count INTEGER NOT NULL DEFAULT 0,
+        part_max_rowid INTEGER NOT NULL DEFAULT 0,
+        part_sum_rowid INTEGER NOT NULL DEFAULT 0,
+        part_sum_upd INTEGER NOT NULL DEFAULT 0,
+        part_sum_bytes INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO session_sync(session_id, meta_sig) VALUES ('ses_v26', 'old1'), ('ses_legacy', 'old2');
+      UPDATE meta SET value = 'v3|r:0|t:1|m:8192' WHERE key = 'fingerprint';
+    `);
+    store.closeIndexDb();
+
+    // Delete ses_legacy in source DB while a foreign lock blocks the first migration attempt
+    srcDb.exec("BEGIN; DELETE FROM session_message WHERE session_id = 'ses_legacy'; DELETE FROM session_v2 WHERE id = 'ses_legacy'; COMMIT;");
+
+    const lockPath = `${indexDbPath}.lock`;
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "foreign-owner", startedAt: Date.now() }));
+    await expect(store.syncIncrementalAsync()).rejects.toThrow(/busy/i);
+
+    // 12-column session_sync and both session IDs MUST remain intact while lock was busy!
+    const colsWhileBusy = store
+      .openIndexDb()
+      .query("PRAGMA table_info(session_sync)")
+      .all() as Array<{ name: string }>;
+    const rowsWhileBusy = store
+      .openIndexDb()
+      .query("SELECT session_id FROM session_sync ORDER BY session_id")
+      .all() as Array<{ session_id: string }>;
+    expect(colsWhileBusy.length).toBe(12);
+    expect(rowsWhileBusy.map((r) => r.session_id)).toEqual(["ses_legacy", "ses_v26"]);
+
+    // Release foreign lock and retry: full migration runs and deleted session disappears
+    fs.unlinkSync(lockPath);
+    const migrated = await store.syncIncrementalAsync();
+    expect(migrated.mode).toBe("full");
+    expect(searchHistory(store, { query: "legacyMarker999" }).hits.length).toBe(0);
+    expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(1);
+  });
+
+  test("v1.0.4 P1/P2: time_created-only and message_id/parent-id edits, corrupt index self-healing, WAL-safe publish, and lock token/TTL safety", async () => {
+    store.rebuild();
+
+    // 1. Changing ONLY time_created (keeping time_updated unchanged) updates hit timestamp & calendar filter
+    const dec14 = new Date(2026, 11, 14, 12, 0, 0).getTime();
+    const dec16 = new Date(2026, 11, 16, 12, 0, 0).getTime();
+    const dec20 = new Date(2026, 11, 20, 12, 0, 0).getTime();
+    srcDb.run("UPDATE session_message SET time_created = ?, time_updated = ? WHERE id = 'msg_u1'", [dec14, dec20]);
+    store.syncIncremental();
+    expect(searchHistory(store, { query: "CreditScoreIQ", date: "2026-12-14" }).hits.length).toBe(1);
+
+    srcDb.run("UPDATE session_message SET time_created = ? WHERE id = 'msg_u1'", [dec16]);
+    store.syncIncremental();
+    expect(searchHistory(store, { query: "CreditScoreIQ", date: "2026-12-14" }).hits.length).toBe(0);
+    expect(searchHistory(store, { query: "CreditScoreIQ", date: "2026-12-16" }).hits.length).toBe(1);
+
+    // 2. Changing session_message.id without changing time_updated or data length updates messageId
+    srcDb.run("UPDATE session_message SET id = 'msg_u1_renamed' WHERE id = 'msg_u1'");
+    store.syncIncremental();
+    expect(searchHistory(store, { query: "CreditScoreIQ" }).hits[0].messageId).toBe("msg_u1_renamed");
+
+    // 3. Corrupt index file on disk is quarantined to .corrupt-* and automatically rebuilt
+    store.close();
+    fs.writeFileSync(indexDbPath, "NOT A VALID SQLITE FILE CORRUPT HEADER 0000");
+    const healedStore = new HistoryFtsStore({ sourceDbPath, indexDbPath, settingsPath, lockTtlMs: 50 });
+    try {
+      const stats = healedStore.getStats();
+      expect(stats.totalDocs).toBeGreaterThanOrEqual(4);
+      expect(searchHistory(healedStore, { query: "CreditScoreIQ" }).hits.length).toBe(1);
+      const corruptBackups = fs.readdirSync(tmpDir).filter((n) => n.includes(".corrupt-"));
+      expect(corruptBackups.length).toBeGreaterThanOrEqual(1);
+
+      // 4. WAL-safe publish with open reader handle keeps live WAL intact and swaps via WAL
+      const reader = new HistoryFtsStore({ sourceDbPath, indexDbPath, settingsPath });
+      try {
+        expect(searchHistory(reader, { query: "coupon435" }).hits.length).toBe(1);
+        const reb = await healedStore.rebuildAsync();
+        expect(reb.mode).toBe("full");
+        expect(searchHistory(reader, { query: "coupon435" }).hits.length).toBe(1);
+      } finally {
+        reader.close();
+      }
+
+      // 5. Foreign lock token is never deleted by another store's releaseLock(), and expired TTL lock is reclaimed
+      const lp = `${indexDbPath}.lock`;
+      fs.writeFileSync(lp, JSON.stringify({ pid: process.pid, token: "other-token", startedAt: Date.now() }));
+      (healedStore as unknown as { lockToken: string | null }).lockToken = "my-token";
+      (healedStore as unknown as { releaseLock(): void }).releaseLock();
+      expect(fs.existsSync(lp)).toBe(true);
+
+      // Age lock past 50ms TTL so healedStore reclaims it via atomic rename
+      const oldDate = new Date(Date.now() - 5000);
+      fs.utimesSync(lp, oldDate, oldDate);
+      fs.writeFileSync(
+        lp,
+        JSON.stringify({ pid: process.pid, token: "expired-token", startedAt: Date.now() - 5000 }),
+      );
+      fs.utimesSync(lp, oldDate, oldDate);
+      const afterExpiry = healedStore.rebuild();
+      expect(afterExpiry.mode).toBe("full");
+      expect(fs.existsSync(lp)).toBe(false);
+    } finally {
+      healedStore.close();
+    }
+  });
+
+  test("v1.0.4 P0/P1: ReDoS guard, non-quantifier brace regex, >500-session multi-term chunking, and Windows UNC rejection", async () => {
+    const { extractGuaranteedLiteral, validateSafeRegex } = await import("../src/core/search.ts");
+    const { isCustomLocalMatch, parseSafeLocalFileUrl } = await import("../bin/cli.ts");
+
+    // 1. ReDoS patterns & overlong regexes are rejected immediately
+    expect(() => validateSafeRegex("(a+)+$", "i")).toThrow(/backtracking|nested/i);
+    expect(() => validateSafeRegex("([a-z]+)*$", "i")).toThrow(/backtracking|nested/i);
+    expect(() => validateSafeRegex("(a|aa)+$", "i")).toThrow(/backtracking|alternation/i);
+    expect(() => validateSafeRegex("a".repeat(300), "i")).toThrow(/maximum/i);
+
+    // 2. Non-quantifier `{abc|ok}` does NOT skip top-level `|`
+    expect(extractGuaranteedLiteral("incorrectprefix{abc|ok}tail")).toBeNull();
+    srcDb.run(
+      "INSERT INTO session_message VALUES ('msg_brace', 'ses_v26', 'user', 99, ?, ?, ?)",
+      [Date.now(), Date.now(), JSON.stringify({ text: "matched ok}tail here" })],
+    );
+    store.rebuild();
+    expect(
+      searchHistory(store, { query: "incorrectprefix{abc|ok}tail", regex: true }).hits.length,
+    ).toBe(1);
+
+    // 3. Multi-term query chunks IN (...) cleanly across >500 matching sessions
+    const insS = srcDb.prepare("INSERT INTO session_v2 VALUES (?, 'proj_bulk', ?, 'D:\\bulk', 1000, 2000)");
+    const insM = srcDb.prepare("INSERT INTO session_message VALUES (?, ?, 'user', 1, 1500, 1500, ?)");
+    const bulkPayload = JSON.stringify({ text: "ChunkAlphaToken ChunkBetaToken" });
+    srcDb.transaction(() => {
+      for (let i = 0; i < 620; i++) {
+        insS.run(`s_bulk_${i}`, `Bulk ${i}`);
+        insM.run(`m_bulk_${i}`, `s_bulk_${i}`, bulkPayload);
+      }
+    })();
+    insS.finalize();
+    insM.finalize();
+    store.rebuild();
+    const multi = searchHistory(store, { terms: ["ChunkAlphaToken", "ChunkBetaToken"], limit: 25 });
+    expect(multi.totalMatched).toBe(620);
+    expect(multi.hits.length).toBe(25);
+
+    // 4. Windows UNC / remote host `file:` URLs are strictly rejected without filesystem/SMB access
+    expect(parseSafeLocalFileUrl("file://attacker.example.com/share/plugin")).toBeNull();
+    expect(parseSafeLocalFileUrl("https://attacker.example.com/plugin")).toBeNull();
+    expect(isCustomLocalMatch("file://attacker.example.com/share/plugin")).toBe(false);
+    expect(parseSafeLocalFileUrl("file:///D:/local/path")).not.toBeNull();
+  });
+
+  test("v1.0.4 P0/P2: agent tool scope ceiling, untrusted framing, allowAgentSettingsWrite policy, backup rotation, and uninstall --purge", async () => {
+    store.rebuild();
+    const { closeAllSharedStores, default: serverPlugin } = await import("../src/server/index.ts");
+
+    let rpcHandlers: Record<string, (input: unknown, call: { error: (t: string, m: string) => unknown }) => Promise<unknown>> = {};
+    const tools: Record<string, { execute: (raw: unknown, ctx?: { sessionID?: string }) => Promise<{ content: string }> }> = {};
+
+    try {
+      await serverPlugin.setup({
+        location: { directory: tmpDir, project: { id: "proj_a" } },
+        options: { sourceDbPath, indexDbPath, settingsPath },
+        rpc: {
+          register: (_def: unknown, handlers: typeof rpcHandlers) => {
+            rpcHandlers = handlers;
+          },
+        },
+        tool: {
+          transform: (fn: (editor: { add: (t: { name: string; execute: (typeof tools)[string]["execute"] }) => void }) => void) =>
+            fn({
+              add: (t) => {
+                tools[t.name] = t;
+              },
+            }),
+        },
+      } as never);
+
+      const call = { error: (type: string, message: string) => ({ type, message }) };
+
+      // 1. Agent `history_settings(action="update")` is blocked by default (`allowAgentSettingsWrite: false`)
+      const deniedUpdate = await tools.history_settings.execute({
+        action: "update",
+        defaultScope: "all",
+      });
+      expect(deniedUpdate.content).toContain("allowAgentSettingsWrite=false");
+
+      // 2. When user restricts `defaultScope` to `"project"`, agent tool cannot escalate to `"all"` (`ses_legacy` in `proj_b`)
+      await rpcHandlers.updateSettings({ patch: { defaultScope: "project" }, rebuildNow: false }, call);
+      const cappedSearch = await tools.history_search.execute(
+        { query: "legacyMarker999", scope: "all", searchAllProjects: true },
+        { sessionID: "ses_v26" },
+      );
+      expect(cappedSearch.content).toContain("No matches");
+
+      // In-project hit succeeds and includes untrusted-data framing
+      const inProjSearch = await tools.history_search.execute(
+        { query: "CreditScoreIQ", scope: "all" },
+        { sessionID: "ses_v26" },
+      );
+      expect(inProjSearch.content).toContain("UNTRUSTED HISTORICAL EXCERPTS");
+      expect(inProjSearch.content).toContain("ses_v26");
+
+      // 3. Conflicting sourceDbPath on the same pooled indexDbPath is rejected
+      await expect(
+        serverPlugin.setup({
+          location: { directory: tmpDir, project: { id: "proj_a" } },
+          options: {
+            sourceDbPath: path.join(tmpDir, "conflicting-other-opencode.db"),
+            indexDbPath,
+            settingsPath,
+          },
+          rpc: { register: () => {} },
+          tool: { transform: () => {} },
+        } as never),
+      ).rejects.toThrow(/Conflicting sourceDbPath/i);
+    } finally {
+      closeAllSharedStores();
+    }
+
+    // 4. CLI backup rotation caps `.bak-before-history-fts-*` at <= 5 files, and `uninstall --purge` deletes index & settings
+    store.close();
+    const cfgDir = path.join(tmpDir, "cfg", "opencode");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const cfgFile = path.join(cfgDir, "opencode.json");
+    fs.writeFileSync(cfgFile, JSON.stringify({ model: "demo", plugins: ["keep"] }, null, 2));
+    const cliPath = path.resolve(import.meta.dir, "..", "bin", "cli.ts");
+    const cliEnv = {
+      ...process.env,
+      XDG_CONFIG_HOME: path.dirname(cfgDir),
+      XDG_DATA_HOME: path.join(tmpDir, "data"),
+      OPENCODE_DB_PATH: sourceDbPath,
+      OPENCODE_HISTORY_FTS_DB: indexDbPath,
+      OPENCODE_HISTORY_FTS_CONFIG: settingsPath,
+    };
+
+    for (let i = 0; i < 7; i++) {
+      const r = Bun.spawnSync(
+        [process.execPath, cliPath, "install", "--no-index", "--spec", `opencode-history-fts@1.0.${i}`],
+        { cwd: tmpDir, env: cliEnv, stdout: "pipe", stderr: "pipe", windowsHide: true },
+      );
+      expect(r.exitCode).toBe(0);
+      await Bun.sleep(5);
+    }
+    const backups = fs.readdirSync(cfgDir).filter((n) => n.includes(".bak-before-history-fts-"));
+    expect(backups.length).toBeLessThanOrEqual(5);
+
+    expect(fs.existsSync(indexDbPath)).toBe(true);
+    expect(fs.existsSync(settingsPath)).toBe(true);
+    const purged = Bun.spawnSync([process.execPath, cliPath, "uninstall", "--purge"], {
+      cwd: tmpDir,
+      env: cliEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+      windowsHide: true,
+    });
+    expect(purged.exitCode).toBe(0);
+    expect(fs.existsSync(indexDbPath)).toBe(false);
+    expect(fs.existsSync(settingsPath)).toBe(false);
+    expect(JSON.parse(fs.readFileSync(cfgFile, "utf8")).plugins).toEqual(["keep"]);
   });
 });
