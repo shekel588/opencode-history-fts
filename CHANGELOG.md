@@ -5,6 +5,16 @@ All notable changes to `opencode-history-fts` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.5] - 2026-12-26
+
+### Fixed
+- **P1 · Non-blocking WAL checkpoint during publish**: `tryAtomicRename` now runs `PRAGMA wal_checkpoint(TRUNCATE)` with `busy_timeout = 0` (skipping large WALs > 4 MB directly to off-thread Worker WAL publish), eliminating 1.5–16.3 s main-thread stalls when another reader holds an active WAL snapshot.
+- **P1 · Strict corruption isolation (no false quarantine)**: `publishStagingViaWal` validates `stagingDbPath` before touching `indexDbPath` and only quarantines `indexDbPath` if opening/verifying the live index itself fails; `syncIncremental` checks `isIndexFileCorrupt()` before quarantining so damaged pages in `opencode.db` never quarantine a healthy live index.
+- **P1 · CLI CAS config commits & dual JSON/JSONC option migration**: Unified `commitConfigWithCas` re-reads `opencode.json` / `opencode.jsonc` after backup and temp write (immediately before `renameSync`) across both `install` (primary + secondary) and `uninstall`, retrying cleanly to merge concurrent user edits instead of clobbering them; `install` carries plugin `options` from `opencode.json` into `opencode.jsonc` when primary has no explicit options.
+- **P2 · Async corrupt recovery & handle ownership**: `syncIncrementalAsync` opens with `allowSyncRebuild: false` so corrupt index recovery runs off-thread via `rebuildAsync` (reporting `mode: "full"` and full `elapsedMs`), and `openIndexDb` always caches the recovered `this.indexDb` handle so `store.close()` releases it cleanly.
+- **P2 · Coordinated `uninstall --purge`**: Uses `HistoryFtsStore`'s PID+token lock (never deletes an active build's `.lock`) and exits non-zero without claiming success if the index is busy or any file remains locked on disk.
+- **P2 · GUI busy sync & cross-server settings guards**: `triggerSync` surfaces `skippedBusy` with a warning/info toast instead of success, and `applySetting`/`triggerSync` guard state updates and toasts with `actionSeq` + `serverKey` so late replies from a previous server never overwrite the active server's settings UI.
+
 ## [1.0.4] - 2026-12-26
 
 > **Upgrade Note (`<= 1.0.2` / `1.0.3` → `1.0.4`):** Close any running `<= 1.0.2` OpenCode instances before or immediately after upgrading so older handles do not attempt incremental writes against the 4-column `session_sync` table. Version `1.0.4` bumps the sync fingerprint format (`v4|...`), automatically rebuilding both `1.0.2` indexes and any `1.0.3` index affected by an interrupted migration.

@@ -607,15 +607,40 @@ describe("HistoryFtsStore & searchHistory", () => {
       const corruptBackups = fs.readdirSync(tmpDir).filter((n) => n.includes(".corrupt-"));
       expect(corruptBackups.length).toBeGreaterThanOrEqual(1);
 
-      // 4. WAL-safe publish with open reader handle keeps live WAL intact and swaps via WAL
-      const reader = new HistoryFtsStore({ sourceDbPath, indexDbPath, settingsPath });
+      // 4. WAL-safe publish with open pinned reader transaction proves snapshot transition without stalling
+      const pinnedReader = new Database(indexDbPath, { readonly: true });
       try {
-        expect(searchHistory(reader, { query: "coupon435" }).hits.length).toBe(1);
+        pinnedReader.exec("BEGIN;");
+        const beforeRow = pinnedReader
+          .query("SELECT content FROM docs WHERE message_id = 'msg_leg1'")
+          .get() as { content: string };
+        expect(beforeRow.content).toContain("legacyMarker999");
+
+        srcDb.run(
+          "UPDATE session_message SET data = ?, time_updated = ? WHERE id = 'msg_leg1'",
+          [JSON.stringify({ content: [{ type: "text", text: "UpdatedAfterWalSwap777" }] }), Date.now() + 5000],
+        );
+        const t0 = performance.now();
         const reb = await healedStore.rebuildAsync();
+        const wall = performance.now() - t0;
         expect(reb.mode).toBe("full");
-        expect(searchHistory(reader, { query: "coupon435" }).hits.length).toBe(1);
+        expect(wall).toBeLessThan(2000);
+        // Pinned reader still sees old snapshot until COMMIT, then sees UpdatedAfterWalSwap777
+        const duringRow = pinnedReader
+          .query("SELECT content FROM docs WHERE message_id = 'msg_leg1'")
+          .get() as { content: string };
+        expect(duringRow.content).toContain("legacyMarker999");
+        pinnedReader.exec("COMMIT;");
+        const afterRow = pinnedReader
+          .query("SELECT content FROM docs WHERE message_id = 'msg_leg1'")
+          .get() as { content: string };
+        expect(afterRow.content).toContain("UpdatedAfterWalSwap777");
       } finally {
-        reader.close();
+        try {
+          pinnedReader.close();
+        } catch {
+          // ignore
+        }
       }
 
       // 5. Foreign lock token is never deleted by another store's releaseLock(), and expired TTL lock is reclaimed
@@ -794,5 +819,77 @@ describe("HistoryFtsStore & searchHistory", () => {
     expect(fs.existsSync(indexDbPath)).toBe(false);
     expect(fs.existsSync(settingsPath)).toBe(false);
     expect(JSON.parse(fs.readFileSync(cfgFile, "utf8")).plugins).toEqual(["keep"]);
+  });
+
+  test("v1.0.5 P1/P2: staging/source errors never quarantine healthy index, recovered handle closes cleanly, and dual JSON+JSONC preserves options", async () => {
+    const { publishStagingViaWal } = await import("../src/core/staging.ts");
+
+    store.updateSettings({ autoSync: false });
+    store.rebuild();
+    store.close();
+
+    // 1. Corrupt staging DB must throw WITHOUT quarantining the healthy live index
+    const badStaging = path.join(tmpDir, "bad-staging.db");
+    fs.writeFileSync(badStaging, "not a sqlite database at all".repeat(50));
+    expect(() => publishStagingViaWal(badStaging, indexDbPath)).toThrow();
+    expect(fs.readdirSync(tmpDir).filter((n) => n.includes(".corrupt-")).length).toBe(0);
+    expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(1);
+
+    // 2. Corrupt live index recovered via openIndexDb reuses cached handle and closes cleanly on store.close()
+    store.close();
+    fs.writeFileSync(indexDbPath, "broken live index bytes ".repeat(80));
+    const h1 = store.openIndexDb();
+    const h2 = store.openIndexDb();
+    expect(h1).toBe(h2);
+    store.close();
+    let stillOpen = false;
+    try {
+      stillOpen = !!h1.query("SELECT 1").get();
+    } catch {
+      stillOpen = false;
+    }
+    expect(stillOpen).toBe(false);
+
+    // 3. Dual opencode.json (with plugin options) + opencode.jsonc (no plugin options) migrates options into jsonc
+    const cfgDir = path.join(tmpDir, "dual-cfg", "opencode");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const jsonPath = path.join(cfgDir, "opencode.json");
+    const jsoncPath = path.join(cfgDir, "opencode.jsonc");
+    fs.writeFileSync(
+      jsonPath,
+      JSON.stringify({
+        plugins: ["keep-json", { package: "opencode-history-fts@1.0.3", options: { defaultLimit: 47, includeTools: false } }],
+      }),
+    );
+    fs.writeFileSync(jsoncPath, '// keep header\n{"model":"fixture/demo"}\n');
+    const cliPath = path.resolve(import.meta.dir, "..", "bin", "cli.ts");
+    const dualRes = Bun.spawnSync(
+      [process.execPath, cliPath, "install", "--no-index", "--spec", "opencode-history-fts@1.0.5"],
+      {
+        cwd: tmpDir,
+        env: {
+          ...process.env,
+          XDG_CONFIG_HOME: path.dirname(cfgDir),
+          XDG_DATA_HOME: path.join(tmpDir, "data"),
+          OPENCODE_DB_PATH: sourceDbPath,
+          OPENCODE_HISTORY_FTS_DB: indexDbPath,
+          OPENCODE_HISTORY_FTS_CONFIG: settingsPath,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      },
+    );
+    expect(dualRes.exitCode).toBe(0);
+    const afterJson = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as { plugins: unknown[] };
+    const afterJsonc = Bun.JSONC.parse(fs.readFileSync(jsoncPath, "utf8")) as {
+      model: string;
+      plugins: Array<{ package?: string; options?: { defaultLimit?: number; includeTools?: boolean } }>;
+    };
+    expect(afterJson.plugins).toEqual(["keep-json"]);
+    expect(afterJsonc.model).toBe("fixture/demo");
+    expect(afterJsonc.plugins).toEqual([
+      { package: "opencode-history-fts@1.0.5", options: { defaultLimit: 47, includeTools: false } },
+    ]);
   });
 });

@@ -1130,10 +1130,11 @@ function runMultiTermQuery(
     latest_ts: number;
   };
   const sids = [...candidateSessions];
-  let sessionRows: SessionSummaryRow[];
-  if (sids.length <= SQLITE_IN_CHUNK_SIZE) {
-    const ph = sids.map(() => "?").join(", ");
-    sessionRows = db
+  const merged: SessionSummaryRow[] = [];
+  for (let offset = 0; offset < sids.length; offset += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = sids.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+    const ph = chunk.map(() => "?").join(", ");
+    const partRows = db
       .query(
         `SELECT d.session_id, d.project_id, d.directory, d.session_title,
                 MAX(d.ts) AS latest_ts
@@ -1143,28 +1144,13 @@ function runMultiTermQuery(
          ORDER BY latest_ts DESC
          LIMIT ?`,
       )
-      .all(...sids, ...binds, limit) as SessionSummaryRow[];
-  } else {
-    const merged: SessionSummaryRow[] = [];
-    for (let offset = 0; offset < sids.length; offset += SQLITE_IN_CHUNK_SIZE) {
-      const chunk = sids.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
-      const ph = chunk.map(() => "?").join(", ");
-      const partRows = db
-        .query(
-          `SELECT d.session_id, d.project_id, d.directory, d.session_title,
-                  MAX(d.ts) AS latest_ts
-           FROM docs d
-           WHERE d.session_id IN (${ph}) ${whereAnd}
-           GROUP BY d.session_id
-           ORDER BY latest_ts DESC
-           LIMIT ?`,
-        )
-        .all(...chunk, ...binds, limit) as SessionSummaryRow[];
-      merged.push(...partRows);
-    }
-    merged.sort((a, b) => b.latest_ts - a.latest_ts);
-    sessionRows = merged.slice(0, limit);
+      .all(...chunk, ...binds, limit) as SessionSummaryRow[];
+    merged.push(...partRows);
   }
+  if (sids.length > SQLITE_IN_CHUNK_SIZE) {
+    merged.sort((a, b) => b.latest_ts - a.latest_ts);
+  }
+  const sessionRows = merged.slice(0, limit);
 
   const hits: SearchHit[] = [];
   const perTermBudget = Math.max(20, Math.floor(snippetChars / Math.min(terms.length, 3)));

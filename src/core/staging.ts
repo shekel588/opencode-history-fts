@@ -867,14 +867,48 @@ export function buildStagingIndex(input: {
 }
 
 /**
+ * Validate that a staging DB file exists, is a readable SQLite database, and contains the
+ * expected tables (`docs`, `session_sync`, `meta`) BEFORE touching or quarantining `indexDbPath`.
+ */
+function verifyStagingDbReadable(stagingDbPath: string): void {
+  if (!fs.existsSync(stagingDbPath)) {
+    const err = new Error(`Staging database not found: ${stagingDbPath}`) as Error & { code?: string };
+    err.code = "SQLITE_CANTOPEN";
+    throw err;
+  }
+  let stg: Database | null = null;
+  try {
+    stg = new Database(stagingDbPath, { readonly: true });
+    stg.query("SELECT COUNT(*) AS c FROM docs").get();
+    stg.query("SELECT COUNT(*) AS c FROM session_sync").get();
+    stg.query("SELECT COUNT(*) AS c FROM meta").get();
+  } finally {
+    try {
+      stg?.close(true);
+    } catch {
+      try {
+        stg?.close(false);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
  * Atomic WAL snapshot swap from a completed staging DB onto an existing live DB file
  * when OS file rename cannot replace an open Windows handle held by another reader.
  * Drops FTS triggers for bulk copy + single FTS5 rebuild inside one BEGIN IMMEDIATE ... COMMIT
  * transaction so concurrent WAL readers only ever see old or new complete snapshots.
+ *
+ * Strictly isolates staging errors from live-index corruption: `indexDbPath` is ONLY quarantined
+ * if opening/verifying `indexDbPath` ITSELF fails with a SQLite corruption error — NEVER when
+ * `stagingDbPath` is missing, unreadable, or incomplete!
  */
 export function publishStagingViaWal(stagingDbPath: string, indexDbPath: string): void {
   ensureSecureDir(path.dirname(indexDbPath));
-  const publishOnce = () => {
+
+  const openAndVerifyLive = (): Database => {
     const live = new Database(indexDbPath);
     secureChmod(indexDbPath, 0o600);
     try {
@@ -886,6 +920,35 @@ export function publishStagingViaWal(stagingDbPath: string, indexDbPath: string)
         ${TABLES_DDL}
         ${TRIGGERS_DDL}
       `);
+      live.query("SELECT value FROM meta LIMIT 1").get();
+      live.query("SELECT COUNT(*) AS c FROM docs").get();
+      return live;
+    } catch (err) {
+      try {
+        live.close(false);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  };
+
+  try {
+    // Step 1: Verify staging DB BEFORE touching or potentially quarantining the live index!
+    verifyStagingDbReadable(stagingDbPath);
+
+    // Step 2: Open and verify ONLY the live index; quarantine ONLY if the live index itself is corrupt.
+    let live: Database;
+    try {
+      live = openAndVerifyLive();
+    } catch (err) {
+      if (!isCorruptSqliteError(err)) throw err;
+      quarantineCorruptDbFiles(indexDbPath);
+      live = openAndVerifyLive();
+    }
+
+    // Step 3: Both staging and live are verified healthy — perform atomic WAL swap.
+    try {
       live.run("ATTACH DATABASE ? AS stg", [stagingDbPath]);
       try {
         live.exec("BEGIN IMMEDIATE;");
@@ -942,16 +1005,6 @@ export function publishStagingViaWal(stagingDbPath: string, indexDbPath: string)
           // ignore
         }
       }
-    }
-  };
-
-  try {
-    try {
-      publishOnce();
-    } catch (err) {
-      if (!isCorruptSqliteError(err)) throw err;
-      quarantineCorruptDbFiles(indexDbPath);
-      publishOnce();
     }
   } finally {
     for (const suffix of ["", "-wal", "-shm"]) {

@@ -68,6 +68,7 @@ const STRINGS = {
     noMatches: "No matches found.",
     serverOffline: "OpenCode server is not reachable.",
     syncedOk: "Index synced",
+    syncBusy: "Index is busy (sync skipped — retry shortly)",
     rebuiltOk: "Index rebuilt",
     savedOk: "Settings saved",
     openSessionHint: "Click or press Enter to open conversation",
@@ -127,6 +128,7 @@ const STRINGS = {
     noMatches: "Совпадений не найдено.",
     serverOffline: "Сервер OpenCode недоступен.",
     syncedOk: "Индекс обновлён",
+    syncBusy: "Индекс занят (синхронизация пропущена — повторите позже)",
     rebuiltOk: "Индекс пересобран",
     savedOk: "Настройки сохранены",
     openSessionHint: "Клик или Enter — открыть беседу",
@@ -272,6 +274,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   let searchSeq = 0;
   let statsSeq = 0;
+  let actionSeq = 0;
   let scopePinnedByUser = false;
   /** @type {any} */
   let debounceTimer = null;
@@ -312,6 +315,8 @@ module.exports = plugin.defineWindow((ctx) => {
     // Invalidate and reload server stats whenever the target server changes (never cancel same-server stats on mere session switch!).
     if (prevServerKey && prevServerKey !== nextServerKey) {
       statsSeq++;
+      actionSeq++;
+      state.busy = false;
       state.stats = null;
       state.statsError = null;
       state.statsLoading = false;
@@ -424,10 +429,14 @@ module.exports = plugin.defineWindow((ctx) => {
   /** @param {Record<string, unknown>} patch */
   async function applySetting(patch) {
     if (state.busy) return;
+    const seq = ++actionSeq;
+    const reqServerKey = state.serverKey;
     state.busy = true;
     changed.Fire();
     try {
       const res = await rpc("updateSettings", { patch, rebuildNow: true });
+      // Ignore late setting save replies from a previous server so they never overwrite the active server's UI!
+      if (seq !== actionSeq || reqServerKey !== state.serverKey) return;
       if (state.stats && res?.settings) state.stats.settings = res.settings;
       Toast.Success(
         res?.requiresRebuild && res?.sync
@@ -439,29 +448,45 @@ module.exports = plugin.defineWindow((ctx) => {
       if (applyScope) scopePinnedByUser = false;
       await loadStats({ applyScope });
     } catch (err) {
+      if (seq !== actionSeq || reqServerKey !== state.serverKey) return;
       Toast.Error(err instanceof Error ? err.message : String(err));
     } finally {
-      state.busy = false;
-      changed.Fire();
+      if (seq === actionSeq) {
+        state.busy = false;
+        changed.Fire();
+      }
     }
   }
 
   /** @param {boolean} full */
   async function triggerSync(full) {
     if (state.busy) return;
+    const seq = ++actionSeq;
+    const reqServerKey = state.serverKey;
     state.busy = true;
     changed.Fire();
     try {
       const res = await rpc("sync", { full });
-      Toast.Success(
-        `${full ? t("rebuiltOk") : t("syncedOk")}: ${res.totalDocs} docs (${res.elapsedMs} ms)`,
-      );
+      if (seq !== actionSeq || reqServerKey !== state.serverKey) return;
+      if (res?.skippedBusy) {
+        const toast = /** @type {any} */ (Toast);
+        if (typeof toast.Warning === "function") toast.Warning(t("syncBusy"));
+        else if (typeof toast.Info === "function") toast.Info(t("syncBusy"));
+        else Toast.Error(t("syncBusy"));
+      } else {
+        Toast.Success(
+          `${full ? t("rebuiltOk") : t("syncedOk")}: ${res.totalDocs} docs (${res.elapsedMs} ms)`,
+        );
+      }
       await loadStats();
     } catch (err) {
+      if (seq !== actionSeq || reqServerKey !== state.serverKey) return;
       Toast.Error(err instanceof Error ? err.message : String(err));
     } finally {
-      state.busy = false;
-      changed.Fire();
+      if (seq === actionSeq) {
+        state.busy = false;
+        changed.Fire();
+      }
     }
   }
 

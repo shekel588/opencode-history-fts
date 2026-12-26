@@ -176,7 +176,8 @@ export class HistoryFtsStore {
     }
   }
 
-  openIndexDb(): Database {
+  openIndexDb(options: { allowSyncRebuild?: boolean } = {}): Database {
+    const allowSyncRebuild = options.allowSyncRebuild ?? true;
     if (this.indexDb) return this.indexDb;
     ensureSecureDir(path.dirname(this.indexDbPath));
     if (!this.cleanedOrphans) {
@@ -192,7 +193,7 @@ export class HistoryFtsStore {
       quarantineCorruptDbFiles(this.indexDbPath);
       const fresh = this.openAndVerifyIndexDbFile();
       this.indexDb = fresh;
-      if (!this.recoveringCorrupt && !this.lockToken) {
+      if (allowSyncRebuild && !this.recoveringCorrupt && !this.lockToken) {
         this.recoveringCorrupt = true;
         try {
           const src = this.openSourceDb();
@@ -205,7 +206,39 @@ export class HistoryFtsStore {
           this.recoveringCorrupt = false;
         }
       }
-      return this.indexDb ?? this.openAndVerifyIndexDbFile();
+      if (!this.indexDb) {
+        this.indexDb = this.openAndVerifyIndexDbFile();
+      }
+      return this.indexDb;
+    }
+  }
+
+  /**
+   * Verify whether `indexDbPath` itself is actually corrupt (as opposed to an error thrown while
+   * reading `opencode.db`). Prevents quarantining a healthy index when the source DB has a bad page.
+   */
+  private isIndexFileCorrupt(): boolean {
+    if (!fs.existsSync(this.indexDbPath)) return false;
+    let probe: Database | null = null;
+    try {
+      probe = new Database(this.indexDbPath, { readonly: true });
+      const qc = probe.query("PRAGMA quick_check(1)").get() as { quick_check?: string } | null;
+      if (qc?.quick_check !== "ok") return true;
+      probe.query("SELECT value FROM meta LIMIT 1").get();
+      probe.query("SELECT COUNT(*) AS c FROM docs").get();
+      return false;
+    } catch (err) {
+      return isCorruptSqliteError(err);
+    } finally {
+      try {
+        probe?.close(true);
+      } catch {
+        try {
+          probe?.close(false);
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
@@ -424,26 +457,64 @@ export class HistoryFtsStore {
     }
   }
 
+  /** Public lock helpers so CLI `--purge` coordinates cleanly with live builds without stealing locks. */
+  tryAcquireExternalLock(): boolean {
+    return this.acquireLock();
+  }
+
+  releaseExternalLock(): void {
+    this.releaseLock();
+  }
+
   private stagingPath(): string {
     return `${this.indexDbPath}.staging-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`;
   }
 
   /**
-   * Checkpoint WAL, close our local handle, and try direct OS atomic rename (< 1 ms).
-   * NEVER deletes `-wal` or `-shm` before `renameSync` succeeds; if `-wal` still contains
-   * uncheckpointed frames or `renameSync` hits Windows `EBUSY`/`EPERM`/`EACCES`, returns `false`
-   * so `publishStagingViaWal` updates the intact live WAL database without data loss.
+   * Non-blocking WAL checkpoint (`busy_timeout = 0`), close our local handle, and try direct OS
+   * atomic rename (< 1 ms). NEVER waits on an active reader transaction and NEVER deletes `-wal`
+   * or `-shm` before `renameSync` succeeds; if a reader holds a WAL snapshot, `-wal` is large, or
+   * `renameSync` hits Windows `EBUSY`/`EPERM`/`EACCES`, returns `false` immediately so
+   * `publishStagingViaWal` updates the intact live WAL database off-thread in the Worker.
    */
   private tryAtomicRename(stagingDbPath: string): boolean {
+    const walPath = `${this.indexDbPath}-wal`;
+    const walBytes = fileSize(walPath);
+
+    // If a large WAL already exists, skip main-thread checkpoint I/O entirely and publish in Worker.
+    if (walBytes > 4 * 1024 * 1024) {
+      this.closeIndexDb();
+      return false;
+    }
+
     if (this.indexDb) {
+      let checkpointClean = true;
       try {
-        this.indexDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        // Critical: busy_timeout=0 ensures an active reader transaction NEVER stalls the main event loop!
+        this.indexDb.exec("PRAGMA busy_timeout = 0;");
+        const cp = this.indexDb
+          .query("PRAGMA wal_checkpoint(TRUNCATE)")
+          .get() as { busy?: number; log?: number; checkpointed?: number } | null;
+        if (cp && (cp.busy !== 0 || (cp.log ?? 0) !== (cp.checkpointed ?? 0))) {
+          checkpointClean = false;
+        }
       } catch {
-        // ignore
+        checkpointClean = false;
+      } finally {
+        try {
+          this.indexDb.exec("PRAGMA busy_timeout = 15000;");
+        } catch {
+          // ignore
+        }
+      }
+      if (!checkpointClean) {
+        this.closeIndexDb();
+        return false;
       }
     }
+
     this.closeIndexDb();
-    if (fileSize(`${this.indexDbPath}-wal`) > 0) {
+    if (fileSize(walPath) > 0) {
       return false;
     }
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -683,9 +754,11 @@ export class HistoryFtsStore {
     );
   }
 
-  /** Non-blocking incremental sync (offloads full rebuild to Worker when needed). */
+  /** Non-blocking incremental sync (offloads full rebuild & corrupt recovery to Worker). */
   async syncIncrementalAsync(): Promise<IndexSyncResult> {
-    const idx = this.openIndexDb();
+    // Pass allowSyncRebuild: false so a corrupt index is quarantined in <1ms and rebuilt
+    // asynchronously in the Worker instead of blocking the main thread for seconds!
+    const idx = this.openIndexDb({ allowSyncRebuild: false });
     const src = this.openSourceDb();
     const schema = this.detectSourceSchema(src);
     if (!src || schema === "missing") {
@@ -806,7 +879,9 @@ export class HistoryFtsStore {
     try {
       return this.syncIncrementalUnlocked(src, idx, settings, schema, t0);
     } catch (err) {
-      if (!isCorruptSqliteError(err)) throw err;
+      // Only quarantine and rebuild if the live index file ITSELF is corrupt — never when
+      // a SQLITE_CORRUPT error originated from reading a damaged page in `opencode.db`!
+      if (!isCorruptSqliteError(err) || !this.isIndexFileCorrupt()) throw err;
       this.releaseLock();
       this.closeIndexDb();
       quarantineCorruptDbFiles(this.indexDbPath);

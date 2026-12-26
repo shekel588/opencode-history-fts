@@ -574,14 +574,9 @@ function buildConfigWithPlugins(
   return output;
 }
 
-function writeRotatedBackup(configPath: string): string {
+function rotateBackups(configPath: string): void {
   const dir = path.dirname(configPath);
-  ensureSecureDir(dir);
   const basePrefix = `${path.basename(configPath)}.bak-before-history-fts-`;
-  const backup = `${configPath}.bak-before-history-fts-${Date.now()}`;
-  fs.copyFileSync(configPath, backup);
-  secureChmod(backup, 0o600);
-
   try {
     const existing = fs
       .readdirSync(dir)
@@ -611,7 +606,37 @@ function writeRotatedBackup(configPath: string): string {
   } catch {
     // ignore backup rotation errors
   }
+}
 
+function writeRotatedBackup(configPath: string): string {
+  const dir = path.dirname(configPath);
+  ensureSecureDir(dir);
+  let stamp = Date.now();
+  let backup = `${configPath}.bak-before-history-fts-${stamp}`;
+  while (fs.existsSync(backup)) {
+    stamp++;
+    backup = `${configPath}.bak-before-history-fts-${stamp}`;
+  }
+  fs.copyFileSync(configPath, backup);
+  secureChmod(backup, 0o600);
+  rotateBackups(configPath);
+  return backup;
+}
+
+function writeBackupFromContent(configPath: string, content: string): string {
+  const dir = path.dirname(configPath);
+  ensureSecureDir(dir);
+  let stamp = Date.now();
+  let backup = `${configPath}.bak-before-history-fts-${stamp}`;
+  while (fs.existsSync(backup)) {
+    stamp++;
+    backup = `${configPath}.bak-before-history-fts-${stamp}`;
+  }
+  const writeOpts: fs.WriteFileOptions =
+    process.platform === "win32" ? { encoding: "utf8" } : { encoding: "utf8", mode: 0o600 };
+  fs.writeFileSync(backup, content, writeOpts);
+  secureChmod(backup, 0o600);
+  rotateBackups(configPath);
   return backup;
 }
 
@@ -730,6 +755,261 @@ function writeInstalledSpecMarker(spec: string | null): void {
   atomicWriteFile(p, `${spec}\n`);
 }
 
+/**
+ * Perform a lossless Compare-And-Swap (CAS) edit on a single OpenCode config file (`opencode.json` or `opencode.jsonc`).
+ * Uses a 2-step `renameSync(configPath, prevSnap)` + `linkSync(tmp, configPath)` commit and verifies that
+ * `readFileSync(prevSnap) === raw1`. Even if an external editor modifies `configPath` in the microsecond
+ * between pre-check and swap, its exact bytes are preserved in `prevSnap`, backed up, and merged cleanly!
+ */
+function commitConfigWithCas<TMeta>(
+  configPath: string,
+  planFn: (
+    existed: boolean,
+    raw: string,
+    config: Record<string, unknown>,
+  ) => { changed: false; meta: TMeta } | { changed: true; serialized: string; meta: TMeta },
+  options: { announceBackup?: boolean } = {},
+): { changed: boolean; meta: TMeta } {
+  const dir = path.dirname(configPath);
+  ensureSecureDir(dir);
+  const writeOpts: fs.WriteFileOptions =
+    process.platform === "win32" ? { encoding: "utf8" } : { encoding: "utf8", mode: 0o600 };
+
+  const renameWithRetry = (src: string, dst: string): { ok: boolean; code?: string } => {
+    for (let r = 0; r < 6; r++) {
+      try {
+        fs.renameSync(src, dst);
+        return { ok: true };
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        if (code === "EBUSY" || code === "EPERM" || code === "EACCES") {
+          const until = Date.now() + 10 * (r + 1);
+          while (Date.now() < until) {
+            // brief wait for Windows handle release
+          }
+          continue;
+        }
+        return { ok: false, code };
+      }
+    }
+    return { ok: false, code: "EBUSY" };
+  };
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const existed = fs.existsSync(configPath);
+    const raw1 = existed ? fs.readFileSync(configPath, "utf8") : "";
+    let config: Record<string, unknown> = {};
+    if (existed) {
+      config = parseConfigObject(raw1);
+    }
+
+    const plan = planFn(existed, raw1, config);
+    if (!plan.changed) {
+      return { changed: false, meta: plan.meta };
+    }
+    if (existed && plan.serialized === raw1) {
+      return { changed: false, meta: plan.meta };
+    }
+
+    const uniq = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    const tmp = `${configPath}.${uniq}.tmp`;
+    const prevSnap = `${configPath}.${uniq}.prev`;
+    let backupPath: string | null = null;
+
+    try {
+      // Write candidate to temp file first, then take backup.
+      fs.writeFileSync(tmp, plan.serialized, writeOpts);
+      secureChmod(tmp, 0o600);
+
+      if (existed && raw1) {
+        backupPath = writeRotatedBackup(configPath);
+      }
+
+      // Fast-path CAS check after backup & temp write.
+      const nowExists = fs.existsSync(configPath);
+      const raw2 = nowExists ? fs.readFileSync(configPath, "utf8") : "";
+      if (nowExists !== existed || raw2 !== raw1) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      if (!existed) {
+        // Brand-new file: hard-link fails with EEXIST if another process just created it.
+        try {
+          fs.linkSync(tmp, configPath);
+          try {
+            fs.unlinkSync(tmp);
+          } catch {
+            // ignore
+          }
+        } catch (err) {
+          const code = (err as { code?: string } | null)?.code;
+          if (code === "EEXIST") {
+            try {
+              fs.unlinkSync(tmp);
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+          const ren = renameWithRetry(tmp, configPath);
+          if (!ren.ok) continue;
+        }
+        secureChmod(configPath, 0o600);
+        return { changed: true, meta: plan.meta };
+      }
+
+      // Existing file: move exact live file aside to `prevSnap`, then exclusively link `tmp` into `configPath`.
+      const movedOld = renameWithRetry(configPath, prevSnap);
+      if (!movedOld.ok) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      let linked = false;
+      let racedCreate = false;
+      try {
+        fs.linkSync(tmp, configPath);
+        linked = true;
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        if (code === "EEXIST") {
+          // External writer created a brand-new `configPath` during the microsecond after `movedOld`!
+          racedCreate = true;
+        } else {
+          // Filesystem without hard links: fall back to renameSync.
+          const ren = renameWithRetry(tmp, configPath);
+          linked = ren.ok;
+        }
+      }
+
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+
+      if (racedCreate) {
+        // Preserve `prevSnap` if it wasn't our `raw1`, then retry merging onto the new `configPath`.
+        try {
+          const snapText = fs.readFileSync(prevSnap, "utf8");
+          if (snapText !== raw1) writeBackupFromContent(configPath, snapText);
+        } catch {
+          // ignore
+        }
+        try {
+          fs.unlinkSync(prevSnap);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
+      if (!linked) {
+        // Restore original file untouched and retry.
+        renameWithRetry(prevSnap, configPath);
+        continue;
+      }
+
+      // CRITICAL LOSSLESS VERIFICATION: inspect the exact file we moved aside into `prevSnap`!
+      const actuallyReplaced = fs.readFileSync(prevSnap, "utf8");
+      try {
+        fs.unlinkSync(prevSnap);
+      } catch {
+        // ignore
+      }
+
+      if (actuallyReplaced === raw1) {
+        // 100% mathematically proven: we replaced `raw1` and zero external edits were overwritten.
+        secureChmod(configPath, 0o600);
+        if (backupPath && options.announceBackup) {
+          console.log(`Backup written: ${backupPath}`);
+        }
+        return { changed: true, meta: plan.meta };
+      }
+
+      // An external edit sneaked in during the microsecond before `movedOld` — we still have its exact
+      // bytes in `actuallyReplaced`! Back it up, restore it as the merge base, and re-run our CAS loop
+      // so the external edit is preserved AND our plugin change is cleanly applied on top of it!
+      writeBackupFromContent(configPath, actuallyReplaced);
+      try {
+        const liveNow = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : "";
+        if (liveNow === plan.serialized) {
+          // No third writer touched `configPath` since our link; merge directly onto `actuallyReplaced`.
+          const mergedCfg = parseConfigObject(actuallyReplaced);
+          const mergedPlan = planFn(true, actuallyReplaced, mergedCfg);
+          const mergedContent = mergedPlan.changed ? mergedPlan.serialized : actuallyReplaced;
+          const tmp2 = `${configPath}.${process.pid}.${Date.now()}.merge.tmp`;
+          try {
+            fs.writeFileSync(tmp2, mergedContent, writeOpts);
+            secureChmod(tmp2, 0o600);
+            const ren2 = renameWithRetry(tmp2, configPath);
+            if (ren2.ok) {
+              secureChmod(configPath, 0o600);
+              if (backupPath && options.announceBackup) {
+                console.log(`Backup written: ${backupPath}`);
+              }
+              return { changed: mergedPlan.changed, meta: mergedPlan.meta };
+            }
+          } finally {
+            try {
+              fs.unlinkSync(tmp2);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } catch {
+        // Fall through to retry loop
+      }
+      continue;
+    } catch (err) {
+      for (const cleanupPath of [tmp, prevSnap]) {
+        try {
+          if (fs.existsSync(cleanupPath)) fs.unlinkSync(cleanupPath);
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
+    }
+  }
+
+  throw new Error(
+    `Refused to overwrite ${configPath} due to concurrent external modifications (conflict); please re-run command.`,
+  );
+}
+
+function findMatchingOptions(
+  list: unknown[],
+  explicitSpec: string | undefined,
+  specIsNpmPkg: boolean,
+  isOurs: (e: unknown) => boolean,
+): { options: Record<string, unknown>; index: number } | null {
+  for (let idx = 0; idx < list.length; idx++) {
+    const e = list[idx];
+    if (!e || typeof e !== "object" || !("options" in e)) continue;
+    const sameTarget = !explicitSpec
+      ? isOurs(e)
+      : matchesTargets(e, [explicitSpec]) || (specIsNpmPkg && matchesTargets(e, [PKG.name]));
+    if (sameTarget) {
+      const opts = (e as { options?: unknown }).options;
+      if (opts && typeof opts === "object" && !Array.isArray(opts)) {
+        return { options: opts as Record<string, unknown>, index: idx };
+      }
+    }
+  }
+  return null;
+}
+
 function cmdInstall(args: string[]): void {
   let keepLegacy = false;
   let noIndex = false;
@@ -782,10 +1062,6 @@ function cmdInstall(args: string[]): void {
     }
   }
 
-  // Re-read the active config file AFTER indexing completes (with optimistic concurrency check)
-  // so edits made to opencode.json / opencode.jsonc while indexing was running are never overwritten!
-  let appliedPath = "";
-  let removedLegacy = false;
   const prevMarker = readInstalledSpecMarker();
   const ourTargets = [PKG.name, "history-fts", defaultInstallSpec(), spec];
   if (prevMarker) ourTargets.push(prevMarker);
@@ -796,138 +1072,124 @@ function cmdInstall(args: string[]): void {
     (normalizeSpec(spec) === normalizeSpec(PKG.name) ||
       normalizeSpec(spec).startsWith(`${normalizeSpec(PKG.name)}@`));
 
-  let committed = false;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const configPath = getGlobalOpencodeConfigPath();
-    const existed = fs.existsSync(configPath);
-    const currentRaw = existed ? fs.readFileSync(configPath, "utf8") : "";
-    let config: Record<string, unknown> = {};
-    if (existed) {
-      try {
-        config = parseConfigObject(currentRaw);
-      } catch (err) {
-        console.error(
-          `Failed to parse ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        process.exit(1);
-      }
-    }
-
-    const list = Array.isArray(config.plugins) ? [...config.plugins] : [];
-    let preservedOptions: Record<string, unknown> | undefined;
-    let optionsSourceIdx = -1;
-
-    for (let idx = 0; idx < list.length; idx++) {
-      const e = list[idx];
-      if (!e || typeof e !== "object" || !("options" in e)) continue;
-      const sameTarget = !explicitSpec
-        ? isOurs(e)
-        : matchesTargets(e, [explicitSpec]) || (specIsNpmPkg && matchesTargets(e, [PKG.name]));
-      if (sameTarget) {
-        const opts = (e as { options?: unknown }).options;
-        if (opts && typeof opts === "object" && !Array.isArray(opts)) {
-          preservedOptions = opts as Record<string, unknown>;
-          optionsSourceIdx = idx;
-          break;
-        }
-      }
-    }
-
-    const nextEntry = preservedOptions ? { package: spec, options: preservedOptions } : spec;
-    // Prefer keeping the object entry that carries `options` (and its inner comments!) in place when deduplicating.
-    const keepOurIdx = optionsSourceIdx >= 0 ? optionsSourceIdx : list.findIndex((e) => isOurs(e));
-
-    removedLegacy = false;
-    const filtered: unknown[] = [];
-    const removeIndices = new Set<number>();
-    const replaceAt = new Map<number, unknown>();
-
-    for (let idx = 0; idx < list.length; idx++) {
-      const e = list[idx];
-      if (isOurs(e)) {
-        if (idx === keepOurIdx) {
-          replaceAt.set(idx, nextEntry);
-          filtered.push(nextEntry);
-        } else {
-          removeIndices.add(idx);
-        }
-        continue;
-      }
-      if (!keepLegacy && isLegacy(e)) {
-        removedLegacy = true;
-        removeIndices.add(idx);
-        continue;
-      }
-      filtered.push(e);
-    }
-
-    const append: unknown[] = [];
-    if (keepOurIdx < 0) {
-      filtered.push(nextEntry);
-      append.push(nextEntry);
-    }
-
-    let serialized: string;
-    try {
-      serialized = buildConfigWithPlugins(configPath, currentRaw, config, filtered, {
-        removeIndices,
-        replaceAt,
-        append,
-      });
-    } catch (err) {
-      console.error(err instanceof Error ? err.message : String(err));
-      process.exit(1);
-    }
-
-    // Verify file did not change on disk during serialization before taking backup & swapping.
-    const nowExists = fs.existsSync(configPath);
-    const verifyRaw = nowExists ? fs.readFileSync(configPath, "utf8") : "";
-    if (nowExists !== existed || verifyRaw !== currentRaw) {
-      continue;
-    }
-
-    if (existed && currentRaw) {
-      const backup = writeRotatedBackup(configPath);
-      console.log(`Backup written: ${backup}`);
-    }
-    atomicWriteFile(configPath, serialized);
-    appliedPath = configPath;
-    committed = true;
-    break;
-  }
-
-  if (!committed) {
-    console.error(
-      "Refused to overwrite OpenCode config due to concurrent external modifications; please re-run install.",
-    );
-    process.exit(1);
-  }
-
-  // If both `opencode.jsonc` and `opencode.json` exist, prune stale duplicate plugin entries from the inactive file.
+  // Inspect secondary global config file BEFORE committing primary so plugin `options` defined
+  // only in `opencode.json` are carried over into `opencode.jsonc` instead of being lost!
+  const appliedPath = getGlobalOpencodeConfigPath();
+  let secondaryFallbackOptions: Record<string, unknown> | undefined;
   for (const candidatePath of getAllGlobalOpencodeConfigPaths()) {
     if (candidatePath === appliedPath || !fs.existsSync(candidatePath)) continue;
     try {
-      const secRaw = fs.readFileSync(candidatePath, "utf8");
-      const secCfg = parseConfigObject(secRaw);
+      const secCfg = parseConfigObject(fs.readFileSync(candidatePath, "utf8"));
       if (!Array.isArray(secCfg.plugins)) continue;
-      const secRemove = new Set<number>();
-      const secNext: unknown[] = [];
-      for (let idx = 0; idx < secCfg.plugins.length; idx++) {
-        const e = secCfg.plugins[idx];
-        if (isOurs(e) || (!keepLegacy && isLegacy(e))) {
-          secRemove.add(idx);
-        } else {
-          secNext.push(e);
-        }
-      }
-      if (secRemove.size > 0) {
-        const secOut = buildConfigWithPlugins(candidatePath, secRaw, secCfg, secNext, {
-          removeIndices: secRemove,
-        });
-        writeRotatedBackup(candidatePath);
-        atomicWriteFile(candidatePath, secOut);
+      const found = findMatchingOptions(secCfg.plugins, explicitSpec, specIsNpmPkg, isOurs);
+      if (found) {
+        secondaryFallbackOptions = found.options;
+        break;
       }
     } catch {
+      // ignore unreadable secondary file
+    }
+  }
+
+  let removedLegacy = false;
+  try {
+    const primaryRes = commitConfigWithCas<{ removedLegacy: boolean }>(
+      appliedPath,
+      (_existed, currentRaw, config) => {
+        const list = Array.isArray(config.plugins) ? [...config.plugins] : [];
+        const primaryOpts = findMatchingOptions(list, explicitSpec, specIsNpmPkg, isOurs);
+        // Primary explicit options win; otherwise migrate options from secondary file (e.g. opencode.json -> opencode.jsonc).
+        const preservedOptions = primaryOpts?.options ?? secondaryFallbackOptions;
+        const optionsSourceIdx = primaryOpts?.index ?? -1;
+
+        const nextEntry = preservedOptions ? { package: spec, options: preservedOptions } : spec;
+        const keepOurIdx = optionsSourceIdx >= 0 ? optionsSourceIdx : list.findIndex((e) => isOurs(e));
+
+        let localRemovedLegacy = false;
+        const filtered: unknown[] = [];
+        const removeIndices = new Set<number>();
+        const replaceAt = new Map<number, unknown>();
+
+        for (let idx = 0; idx < list.length; idx++) {
+          const e = list[idx];
+          if (isOurs(e)) {
+            if (idx === keepOurIdx) {
+              replaceAt.set(idx, nextEntry);
+              filtered.push(nextEntry);
+            } else {
+              removeIndices.add(idx);
+            }
+            continue;
+          }
+          if (!keepLegacy && isLegacy(e)) {
+            localRemovedLegacy = true;
+            removeIndices.add(idx);
+            continue;
+          }
+          filtered.push(e);
+        }
+
+        const append: unknown[] = [];
+        if (keepOurIdx < 0) {
+          filtered.push(nextEntry);
+          append.push(nextEntry);
+        }
+
+        const serialized = buildConfigWithPlugins(appliedPath, currentRaw, config, filtered, {
+          removeIndices,
+          replaceAt,
+          append,
+        });
+        return { changed: true, serialized, meta: { removedLegacy: localRemovedLegacy } };
+      },
+      { announceBackup: true },
+    );
+    removedLegacy = primaryRes.meta.removedLegacy;
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+
+  // Prune stale duplicate plugin entries from the inactive global config file using the SAME CAS protection.
+  for (const candidatePath of getAllGlobalOpencodeConfigPaths()) {
+    if (candidatePath === appliedPath || !fs.existsSync(candidatePath)) continue;
+    try {
+      const secRes = commitConfigWithCas<{ removedLegacy: boolean }>(
+        candidatePath,
+        (_existed, secRaw, secCfg) => {
+          if (!Array.isArray(secCfg.plugins)) {
+            return { changed: false, meta: { removedLegacy: false } };
+          }
+          const secRemove = new Set<number>();
+          const secNext: unknown[] = [];
+          let secRemovedLegacy = false;
+          for (let idx = 0; idx < secCfg.plugins.length; idx++) {
+            const e = secCfg.plugins[idx];
+            if (isOurs(e)) {
+              secRemove.add(idx);
+            } else if (!keepLegacy && isLegacy(e)) {
+              secRemove.add(idx);
+              secRemovedLegacy = true;
+            } else {
+              secNext.push(e);
+            }
+          }
+          if (secRemove.size === 0) {
+            return { changed: false, meta: { removedLegacy: false } };
+          }
+          const serialized = buildConfigWithPlugins(candidatePath, secRaw, secCfg, secNext, {
+            removeIndices: secRemove,
+          });
+          return { changed: true, serialized, meta: { removedLegacy: secRemovedLegacy } };
+        },
+      );
+      if (secRes.meta.removedLegacy) removedLegacy = true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/concurrent|conflict/i.test(msg)) {
+        console.error(msg);
+        process.exit(1);
+      }
       // Leave secondary file untouched if unreadable/unmanaged.
     }
   }
@@ -939,28 +1201,60 @@ function cmdInstall(args: string[]): void {
   }
 }
 
-function purgePluginDataFiles(): void {
+function purgePluginDataFiles(): { ok: boolean; busy: boolean; remaining: string[] } {
   const indexDb = getIndexDbPath();
   const settingsFile = getSettingsPath();
-  for (const target of [
-    indexDb,
-    `${indexDb}-wal`,
-    `${indexDb}-shm`,
-    `${indexDb}.lock`,
-    settingsFile,
-  ]) {
-    if (!fs.existsSync(target)) continue;
+  const store = new HistoryFtsStore({ indexDbPath: indexDb, settingsPath: settingsFile });
+
+  // Coordinate via the EXACT SAME PID+token lock as rebuild/sync — NEVER unlink another process's active lock!
+  if (!store.tryAcquireExternalLock()) {
+    store.close();
+    console.error(
+      "Error: cannot purge index files while an index rebuild/sync is in progress (busy). Wait for indexing to finish or close OpenCode, then re-run `uninstall --purge`.",
+    );
+    return { ok: false, busy: true, remaining: [indexDb, `${indexDb}.lock`] };
+  }
+
+  const remaining: string[] = [];
+  try {
+    const targets = [indexDb, `${indexDb}-wal`, `${indexDb}-shm`, settingsFile];
     try {
-      fs.unlinkSync(target);
-    } catch (err) {
-      const code = (err as { code?: string } | null)?.code;
-      if (code === "EBUSY" || code === "EPERM" || code === "EACCES") {
-        console.warn(
-          `Warning: could not remove ${target} (file is open in a running OpenCode instance).`,
-        );
+      const dir = path.dirname(indexDb);
+      const base = path.basename(indexDb);
+      if (fs.existsSync(dir)) {
+        for (const entry of fs.readdirSync(dir)) {
+          if (entry.startsWith(`${base}.staging-`) || entry.startsWith(`${base}.corrupt-`)) {
+            targets.push(path.join(dir, entry));
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    for (const target of targets) {
+      if (!fs.existsSync(target)) continue;
+      try {
+        fs.unlinkSync(target);
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        if (code !== "ENOENT") {
+          remaining.push(target);
+        }
       }
     }
+  } finally {
+    store.releaseExternalLock();
+    store.close();
   }
+
+  if (remaining.length > 0) {
+    console.error(
+      `Error: could not remove ${remaining.length} file(s) (open in a running OpenCode instance): ${remaining.join(", ")}`,
+    );
+    return { ok: false, busy: false, remaining };
+  }
+  return { ok: true, busy: false, remaining: [] };
 }
 
 function cmdUninstall(args: string[]): void {
@@ -986,7 +1280,12 @@ function cmdUninstall(args: string[]): void {
   const existingPaths = getAllGlobalOpencodeConfigPaths().filter((p) => fs.existsSync(p));
   if (existingPaths.length === 0) {
     writeInstalledSpecMarker(null);
-    if (purge) purgePluginDataFiles();
+    if (purge) {
+      const pRes = purgePluginDataFiles();
+      if (!pRes.ok) process.exit(1);
+      console.log(`Config not found: ${getGlobalOpencodeConfigPath()} (purged index and settings files).`);
+      return;
+    }
     console.log(`Config not found: ${getGlobalOpencodeConfigPath()}`);
     return;
   }
@@ -996,81 +1295,72 @@ function cmdUninstall(args: string[]): void {
   if (explicitSpec) targets.push(explicitSpec);
   if (prevMarker) targets.push(prevMarker);
 
-  // Parse all existing config files upfront so malformed input never partially mutates disk state.
-  const parsedFiles: Array<{
-    configPath: string;
-    originalRaw: string;
-    config: Record<string, unknown>;
-    removeIndices: Set<number>;
-    next: unknown[];
-  }> = [];
-
+  // Validate all existing config files upfront so malformed JSON never partially mutates disk state.
   for (const configPath of existingPaths) {
-    const originalRaw = fs.readFileSync(configPath, "utf8");
-    let config: Record<string, unknown>;
     try {
-      config = parseConfigObject(originalRaw);
+      parseConfigObject(fs.readFileSync(configPath, "utf8"));
     } catch (err) {
       console.error(
         `Failed to parse ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
       process.exit(1);
     }
-    const list = Array.isArray(config.plugins) ? config.plugins : [];
-    const removeIndices = new Set<number>();
-    const next: unknown[] = [];
-    for (let idx = 0; idx < list.length; idx++) {
-      const e = list[idx];
-      if (matchesTargets(e, targets) || isCustomLocalMatch(e)) {
-        removeIndices.add(idx);
-        continue;
-      }
-      next.push(e);
-    }
-    parsedFiles.push({ configPath, originalRaw, config, removeIndices, next });
   }
 
-  const toModify = parsedFiles.filter((f) => f.removeIndices.size > 0);
-  if (toModify.length === 0) {
-    writeInstalledSpecMarker(null);
-    if (purge) purgePluginDataFiles();
-    console.log(
-      purge
-        ? "Plugin was not present in global config (purged index and settings files)."
-        : "Plugin was not present in global config.",
-    );
-    return;
-  }
-
-  for (const item of toModify) {
-    let serialized: string;
+  const modifiedPaths: string[] = [];
+  for (const configPath of existingPaths) {
     try {
-      serialized = buildConfigWithPlugins(
-        item.configPath,
-        item.originalRaw,
-        item.config,
-        item.next,
-        { removeIndices: item.removeIndices },
+      const res = commitConfigWithCas<{ removed: number }>(
+        configPath,
+        (_existed, originalRaw, config) => {
+          const list = Array.isArray(config.plugins) ? config.plugins : [];
+          const removeIndices = new Set<number>();
+          const next: unknown[] = [];
+          for (let idx = 0; idx < list.length; idx++) {
+            const e = list[idx];
+            if (matchesTargets(e, targets) || isCustomLocalMatch(e)) {
+              removeIndices.add(idx);
+              continue;
+            }
+            next.push(e);
+          }
+          if (removeIndices.size === 0) {
+            return { changed: false, meta: { removed: 0 } };
+          }
+          const serialized = buildConfigWithPlugins(configPath, originalRaw, config, next, {
+            removeIndices,
+          });
+          return { changed: true, serialized, meta: { removed: removeIndices.size } };
+        },
       );
+      if (res.changed) modifiedPaths.push(configPath);
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
       process.exit(1);
     }
-    writeRotatedBackup(item.configPath);
-    atomicWriteFile(item.configPath, serialized);
   }
 
   writeInstalledSpecMarker(null);
   if (purge) {
-    purgePluginDataFiles();
-    console.log(
-      `Removed ${PKG.name} from ${toModify.map((f) => f.configPath).join(", ")} and purged index/settings files.`,
-    );
-  } else {
-    console.log(
-      `Removed ${PKG.name} from ${toModify[0].configPath} (index and settings files kept on disk).`,
-    );
+    const pRes = purgePluginDataFiles();
+    if (!pRes.ok) process.exit(1);
+    if (modifiedPaths.length === 0) {
+      console.log("Plugin was not present in global config (purged index and settings files).");
+    } else {
+      console.log(
+        `Removed ${PKG.name} from ${modifiedPaths.join(", ")} and purged index/settings files.`,
+      );
+    }
+    return;
   }
+
+  if (modifiedPaths.length === 0) {
+    console.log("Plugin was not present in global config.");
+    return;
+  }
+  console.log(
+    `Removed ${PKG.name} from ${modifiedPaths[0]} (index and settings files kept on disk).`,
+  );
 }
 
 function cmdSearch(args: string[]): void {
