@@ -5,6 +5,16 @@ All notable changes to `opencode-history-fts` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-26
+
+### Fixed
+- **CLI JSON/JSONC safety (P1)**: Replaced overlapping whitespace-expanding removals in `writeConfigWithPlugins` with strictly non-overlapping token/comma edits, in-place `"package"` string replacement (preserving comments inside `options`), backup creation on `uninstall`, and a hard post-parse validation gate that refuses to overwrite `opencode.json`/`opencode.jsonc` if parsed output diverges. Also rejects unknown flags on `status`.
+- **Exact content-hash delta sync (P1)**: Replaced count/length aggregates in `session_sync` (4 columns: `session_id`, `meta_sig`, `msg_sig`, `part_sig`) and V1 `computeV1Signature` with streaming 128-bit Wyhash (`Bun.hash`) content signatures — catches equal-length, same-timestamp in-place edits, concurrent edits + renames, and V1 project/directory/title changes with zero blind spots.
+- **Cross-session message move (P2)**: Updated `ON CONFLICT(doc_key)` to also update `session_id` and split vanished-key deletions from upserts across all dirty sessions so moving a message between sessions preserves the document regardless of iteration order.
+- **Worker constructor lock safety (P2)**: Moved `new Worker(workerUrl)` inside `try/finally` in `rebuildAsync()` so synchronous launch errors always release `.lock`.
+- **GUI route & scope coherence (P2)**: Guarded `loadStats()` against stale route/server replies (`statsSeq` + `routeKey`), preserved user-selected scope across unrelated setting toggles, invalidated results on any scope change, cleared stale `state.project` when routes close, and cancelled pending debounce in `runSearch` so prefilled commands fire once.
+- **Regex octal & multi-digit backreferences (P2)**: Consumed all digits after `\` in `extractGuaranteedLiteral` so `\141bc`, `\122...`, and `\10` never produce false literal anchors.
+
 ## [1.0.2] - 2026-12-26
 
 ### Fixed

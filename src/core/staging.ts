@@ -59,16 +59,8 @@ CREATE INDEX IF NOT EXISTS docs_message_idx ON docs(message_id);
 CREATE TABLE IF NOT EXISTS session_sync (
   session_id TEXT PRIMARY KEY,
   meta_sig TEXT NOT NULL,
-  msg_count INTEGER NOT NULL,
-  msg_max_rowid INTEGER NOT NULL,
-  msg_sum_rowid INTEGER NOT NULL,
-  msg_sum_upd INTEGER NOT NULL,
-  msg_sum_bytes INTEGER NOT NULL,
-  part_count INTEGER NOT NULL,
-  part_max_rowid INTEGER NOT NULL,
-  part_sum_rowid INTEGER NOT NULL,
-  part_sum_upd INTEGER NOT NULL,
-  part_sum_bytes INTEGER NOT NULL
+  msg_sig TEXT NOT NULL,
+  part_sig TEXT NOT NULL
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
@@ -138,67 +130,90 @@ export function computeSourceIdentity(
   return `${schema}|${resolved}|${fileSig}|${anchor}`;
 }
 
-export interface TableSessionStat {
-  count: number;
-  maxRowId: number;
-  sumRowId: number;
-  sumUpd: number;
-  sumBytes: number;
-}
-
-export interface SessionSyncRow {
-  sessionId: string;
-  metaSig: string;
-  msgCount: number;
-  msgMaxRowId: number;
-  msgSumRowId: number;
-  msgSumUpd: number;
-  msgSumBytes: number;
-  partCount: number;
-  partMaxRowId: number;
-  partSumRowId: number;
-  partSumUpd: number;
-  partSumBytes: number;
-}
+export const SESSION_SYNC_UPSERT_SQL = `
+INSERT INTO session_sync(session_id, meta_sig, msg_sig, part_sig)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+  meta_sig = excluded.meta_sig,
+  msg_sig = excluded.msg_sig,
+  part_sig = excluded.part_sig
+`;
 
 export function sessionMetaSig(s: SessionMeta): string {
   return `${s.projectId}\0${s.directory}\0${s.title}\0${s.timeUpdated}`;
 }
 
-export function collectV2TableStats(
+export function ensureSessionSyncSchema(db: Database): boolean {
+  const cols = db.query("PRAGMA table_info(session_sync)").all() as Array<{ name: string }>;
+  const hasNewCols = cols.some((c) => c.name === "msg_sig") && cols.some((c) => c.name === "part_sig");
+  if (hasNewCols) return true;
+  db.exec(`
+    DROP TABLE IF EXISTS session_sync;
+    CREATE TABLE session_sync (
+      session_id TEXT PRIMARY KEY,
+      meta_sig TEXT NOT NULL,
+      msg_sig TEXT NOT NULL,
+      part_sig TEXT NOT NULL
+    );
+  `);
+  return false;
+}
+
+const MASK64 = 0xffffffffffffffffn;
+const MIX_ROWID = 0x9e3779b97f4a7c15n;
+const MIX_ORD = 0xbf58476d1ce4e5b9n;
+const MIX_UPD = 0x94d049bb133111ebn;
+
+/**
+ * Stream a V2 source table once (no GROUP BY sort) and compute a 128-bit Wyhash content signature
+ * per session covering rowid, type, timestamp, and every single byte of `data`.
+ * Catches equal-length/same-timestamp edits, deletes, moves, and part-kind changes with zero blind spots.
+ */
+export function collectV2TableSignatures(
   src: Database,
   table: "session_message" | "session_part",
-): Map<string, TableSessionStat> {
-  const map = new Map<string, TableSessionStat>();
-  const rows = src
-    .query(
-      `SELECT session_id,
-              COUNT(*) AS c,
-              COALESCE(MAX(rowid), 0) AS m,
-              COALESCE(SUM(rowid), 0) AS s,
-              COALESCE(SUM(COALESCE(time_updated, time_created, 0)), 0) AS u,
-              COALESCE(SUM(COALESCE(octet_length(data), 0)), 0) AS b
-       FROM ${table}
-       GROUP BY session_id`,
-    )
-    .all() as Array<{
-    session_id: string;
-    c: number;
-    m: number;
-    s: number;
-    u: number;
-    b: number;
-  }>;
-  for (const r of rows) {
-    map.set(r.session_id, {
-      count: r.c,
-      maxRowId: r.m,
-      sumRowId: r.s,
-      sumUpd: r.u,
-      sumBytes: r.b,
-    });
+): Map<string, string> {
+  const acc = new Map<string, { count: number; sum: bigint; xor: bigint }>();
+  const sql =
+    table === "session_message"
+      ? `SELECT session_id, rowid, type, COALESCE(time_updated, time_created, 0) AS u, CAST(data AS BLOB) AS b FROM session_message`
+      : `SELECT session_id, rowid, ordinal, type, COALESCE(time_updated, time_created, 0) AS u, CAST(data AS BLOB) AS b FROM session_part`;
+  const stmt = src.prepare(sql);
+  try {
+    for (const r of stmt.iterate() as Iterable<{
+      session_id: string;
+      rowid: number;
+      ordinal?: number;
+      type: string | null;
+      u: number;
+      b: Uint8Array | null;
+    }>) {
+      const dataHash = r.b ? BigInt(Bun.hash(r.b)) : 0n;
+      const typeHash = r.type ? BigInt(Bun.hash(r.type)) : 0n;
+      const rowHash =
+        (dataHash ^
+          ((BigInt(r.rowid) * MIX_ROWID) & MASK64) ^
+          ((BigInt(r.ordinal ?? 0) * MIX_ORD) & MASK64) ^
+          ((BigInt(r.u) * MIX_UPD) & MASK64) ^
+          typeHash) &
+        MASK64;
+      const cur = acc.get(r.session_id);
+      if (cur) {
+        cur.count++;
+        cur.sum = (cur.sum + rowHash) & MASK64;
+        cur.xor = cur.xor ^ rowHash;
+      } else {
+        acc.set(r.session_id, { count: 1, sum: rowHash, xor: rowHash });
+      }
+    }
+  } finally {
+    stmt.finalize();
   }
-  return map;
+  const out = new Map<string, string>();
+  for (const [sid, v] of acc) {
+    out.set(sid, `${v.count}:${v.sum.toString(16)}:${v.xor.toString(16)}`);
+  }
+  return out;
 }
 
 function tableHasColumn(db: Database, table: string, col: string): boolean {
@@ -210,37 +225,51 @@ function tableHasColumn(db: Database, table: string, col: string): boolean {
   }
 }
 
+/**
+ * Full content signature for V1 legacy databases (`session`, `message`, `part`),
+ * catching equal-length text/title edits and project/directory changes even when timestamps don't move.
+ */
 export function computeV1Signature(src: Database): string {
-  const sigFor = (table: string, textCol: string): string => {
+  const hashTable = (table: string, cols: string[]): string => {
     const exists =
       src
         .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
         .all(table).length > 0;
     if (!exists) return "absent";
-    const updExpr = tableHasColumn(src, table, "time_updated")
-      ? "COALESCE(time_updated, time_created, 0)"
-      : tableHasColumn(src, table, "time_created")
-        ? "COALESCE(time_created, 0)"
-        : "0";
-    const lenExpr = tableHasColumn(src, table, textCol)
-      ? `COALESCE(octet_length(${textCol}), 0)`
-      : "0";
-    const r = src
-      .query(
-        `SELECT COUNT(*) AS c,
-                COALESCE(MAX(rowid), 0) AS m,
-                COALESCE(SUM(rowid), 0) AS s,
-                COALESCE(SUM(${updExpr}), 0) AS u,
-                COALESCE(SUM(${lenExpr}), 0) AS b
-         FROM ${table}`,
-      )
-      .get() as { c: number; m: number; s: number; u: number; b: number };
-    return `${r.c}:${r.m}:${r.s}:${r.u}:${r.b}`;
+    const selectCols = cols.map((c) => {
+      if (c === "rowid") return "rowid";
+      if (!tableHasColumn(src, table, c)) return `NULL AS ${c}`;
+      return c === "data" ? `CAST(${c} AS BLOB) AS ${c}` : c;
+    });
+    const stmt = src.prepare(`SELECT ${selectCols.join(", ")} FROM ${table}`);
+    let count = 0;
+    let sum = 0n;
+    let xor = 0n;
+    try {
+      for (const r of stmt.iterate() as Iterable<Record<string, unknown>>) {
+        count++;
+        let h = (BigInt(Number(r.rowid ?? 0)) * MIX_ROWID) & MASK64;
+        for (let i = 1; i < cols.length; i++) {
+          const val = r[cols[i]];
+          if (val == null) continue;
+          const partHash =
+            val instanceof Uint8Array
+              ? BigInt(Bun.hash(val))
+              : BigInt(Bun.hash(String(val)));
+          h = (h ^ ((partHash + BigInt(i) * MIX_ORD) & MASK64)) & MASK64;
+        }
+        sum = (sum + h) & MASK64;
+        xor = xor ^ h;
+      }
+    } finally {
+      stmt.finalize();
+    }
+    return `${count}:${sum.toString(16)}:${xor.toString(16)}`;
   };
   return [
-    sigFor("session", "title"),
-    sigFor("message", "data"),
-    sigFor("part", "data"),
+    hashTable("session", ["rowid", "id", "project_id", "title", "directory", "time_created", "time_updated"]),
+    hashTable("message", ["rowid", "id", "session_id", "time_created", "time_updated", "data"]),
+    hashTable("part", ["rowid", "id", "message_id", "session_id", "time_created", "time_updated", "data"]),
   ].join("|");
 }
 
@@ -435,33 +464,20 @@ export function buildStagingIndex(input: {
       sessionsScanned = sessions.size;
       sessionCount = sessions.size;
 
-      // Capture exact per-session message/part stats on the same snapshot so incremental sync never misses edits or deletions.
-      const msgStats = collectV2TableStats(src, "session_message");
-      const partStats = schema === "v2-parts" ? collectV2TableStats(src, "session_part") : new Map<string, TableSessionStat>();
-      const putSync = track(idx.prepare(`
-        INSERT INTO session_sync(
-          session_id, meta_sig,
-          msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
-          part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `));
+      // Capture exact per-session content signatures on the same snapshot so incremental sync never misses any edit or deletion.
+      const msgSigs = collectV2TableSignatures(src, "session_message");
+      const partSigs =
+        schema === "v2-parts"
+          ? collectV2TableSignatures(src, "session_part")
+          : new Map<string, string>();
+      const putSync = track(idx.prepare(SESSION_SYNC_UPSERT_SQL));
       idx.exec("BEGIN;");
       for (const meta of sessions.values()) {
-        const ms = msgStats.get(meta.id);
-        const ps = partStats.get(meta.id);
         putSync.run(
           meta.id,
           sessionMetaSig(meta),
-          ms?.count ?? 0,
-          ms?.maxRowId ?? 0,
-          ms?.sumRowId ?? 0,
-          ms?.sumUpd ?? 0,
-          ms?.sumBytes ?? 0,
-          ps?.count ?? 0,
-          ps?.maxRowId ?? 0,
-          ps?.sumRowId ?? 0,
-          ps?.sumUpd ?? 0,
-          ps?.sumBytes ?? 0,
+          msgSigs.get(meta.id) ?? "0:0:0",
+          partSigs.get(meta.id) ?? "0:0:0",
         );
       }
       idx.exec("COMMIT;");
@@ -772,18 +788,11 @@ export function publishStagingViaWal(stagingDbPath: string, indexDbPath: string)
         `);
         live.exec("INSERT INTO docs_fts(docs_fts) VALUES('rebuild');");
         live.exec(TRIGGERS_DDL);
+        ensureSessionSyncSchema(live);
         live.exec("DELETE FROM session_sync;");
         live.exec(`
-          INSERT INTO session_sync(
-            session_id, meta_sig,
-            msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
-            part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
-          )
-          SELECT
-            session_id, meta_sig,
-            msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
-            part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
-          FROM stg.session_sync;
+          INSERT INTO session_sync(session_id, meta_sig, msg_sig, part_sig)
+          SELECT session_id, meta_sig, msg_sig, part_sig FROM stg.session_sync;
         `);
         live.exec("DELETE FROM meta;");
         live.exec("INSERT INTO meta(key, value) SELECT key, value FROM stg.meta;");

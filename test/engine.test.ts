@@ -452,4 +452,61 @@ describe("HistoryFtsStore & searchHistory", () => {
     expect(searchHistory(store, { query: "(?<w>abc)\\k<w>", regex: true }).hits.length).toBe(1);
     expect(searchHistory(store, { query: "colou{00,1}r", regex: true }).hits.length).toBe(1);
   });
+
+  test("v1.0.3 regressions: equal-length same-timestamp edits, message move both directions, Worker ctor throw & octal/backref regex", async () => {
+    store.rebuild();
+
+    // 1. Equal-length, same-timestamp in-place edit on older session + concurrent rename on other session
+    srcDb.exec(`
+      BEGIN;
+      UPDATE session_message SET data = replace(data, 'legacyMarker999', 'legacyMarker777') WHERE id = 'msg_leg1';
+      UPDATE session_v2 SET title = 'ConcurrentRenameX' WHERE id = 'ses_v26';
+      COMMIT;
+    `);
+    const s1 = store.syncIncremental();
+    expect(s1.mode).toBe("incremental");
+    expect(s1.sessionsScanned).toBe(2);
+    expect(searchHistory(store, { query: "legacyMarker999" }).hits.length).toBe(0);
+    expect(searchHistory(store, { query: "legacyMarker777" }).hits.length).toBe(1);
+    expect(searchHistory(store, { query: "ConcurrentRenameX" }).hits.length).toBe(1);
+
+    // 2. Move message between sessions (earlier <- later) must not lose the moved doc
+    const ts = Date.now() + 20000;
+    srcDb.exec(`
+      BEGIN;
+      UPDATE session_message SET session_id = 'ses_v26', seq = 9, time_updated = ${ts} WHERE id = 'msg_leg1';
+      UPDATE session_v2 SET time_updated = ${ts};
+      COMMIT;
+    `);
+    const s2 = store.syncIncremental();
+    expect(s2.mode).toBe("incremental");
+    const movedHit = searchHistory(store, { query: "legacyMarker777" });
+    expect(movedHit.hits.length).toBe(1);
+    expect(movedHit.hits[0].sessionId).toBe("ses_v26");
+
+    // 3. Regex octal escape (\154 = 'l') and multi-digit backreference (\10)
+    expect(searchHistory(store, { query: "\\154egacyMarker777", regex: true }).hits.length).toBe(1);
+    expect(
+      searchHistory(store, { query: "(l)(e)(g)(a)(c)(y)(M)(a)(r)(k)er777", regex: true }).hits.length,
+    ).toBe(1);
+    expect(
+      searchHistory(store, { query: "()(l)(e)(g)(a)(c)(y)(M)(a)(r)\\10?ker777", regex: true }).hits.length,
+    ).toBe(1);
+
+    // 4. Synchronous Worker constructor throw must still release lock so subsequent rebuild succeeds
+    const RealWorker = globalThis.Worker;
+    globalThis.Worker = class {
+      constructor() {
+        throw new Error("simulated ctor failure");
+      }
+    } as unknown as typeof Worker;
+    try {
+      await expect(store.rebuildAsync()).rejects.toThrow(/simulated ctor failure/);
+    } finally {
+      globalThis.Worker = RealWorker;
+    }
+    expect(fs.existsSync(`${indexDbPath}.lock`)).toBe(false);
+    const recovered = await store.rebuildAsync();
+    expect(recovered.mode).toBe("full");
+  });
 });

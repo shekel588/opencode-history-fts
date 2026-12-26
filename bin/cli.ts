@@ -115,8 +115,12 @@ function formatPluginValue(val: unknown, indent: string): string {
     .join("\n");
 }
 
-function parseArrayElementSpans(raw: string, openBracket: number, closeBracket: number): Array<{ start: number; end: number; commaEnd: number }> {
-  const spans: Array<{ start: number; end: number; commaEnd: number }> = [];
+function parseArrayElementSpans(
+  raw: string,
+  openBracket: number,
+  closeBracket: number,
+): Array<{ start: number; end: number; commaPos: number }> {
+  const spans: Array<{ start: number; end: number; commaPos: number }> = [];
   let i = openBracket + 1;
   const skipWsAndComments = () => {
     while (i < closeBracket) {
@@ -183,16 +187,114 @@ function parseArrayElementSpans(raw: string, openBracket: number, closeBracket: 
         i++;
       }
     }
-    let commaEnd = end;
-    let j = i;
-    while (j < closeBracket && /\s/.test(raw[j])) j++;
-    if (raw[j] === ",") {
-      commaEnd = j + 1;
-      i = j + 1;
+    let commaPos = -1;
+    if (i < closeBracket && raw[i] === ",") {
+      commaPos = i;
+      i++;
     }
-    spans.push({ start, end, commaEnd });
+    spans.push({ start, end, commaPos });
   }
   return spans;
+}
+
+/**
+ * Inside a raw JSONC object `{ "package": "...", "options": { ... } }`, find the exact string literal
+ * span of the top-level `"package"` value so upgrading the package spec preserves every comment inside `"options"`.
+ */
+function findPackageValueSpanInObject(objRaw: string): { start: number; end: number } | null {
+  let i = 0;
+  let depth = 0;
+  const skipWsAndComments = () => {
+    while (i < objRaw.length) {
+      if (/\s/.test(objRaw[i])) {
+        i++;
+      } else if (objRaw[i] === "/" && objRaw[i + 1] === "/") {
+        i += 2;
+        while (i < objRaw.length && objRaw[i] !== "\n") i++;
+      } else if (objRaw[i] === "/" && objRaw[i + 1] === "*") {
+        i += 2;
+        while (i < objRaw.length && !(objRaw[i] === "*" && objRaw[i + 1] === "/")) i++;
+        i += 2;
+      } else {
+        break;
+      }
+    }
+  };
+  const readString = (): { value: string; start: number; end: number } => {
+    const start = i;
+    let val = "";
+    i++;
+    while (i < objRaw.length) {
+      if (objRaw[i] === "\\") {
+        val += objRaw[i] + (objRaw[i + 1] ?? "");
+        i += 2;
+      } else if (objRaw[i] === '"') {
+        i++;
+        return { value: val, start, end: i };
+      } else {
+        val += objRaw[i++];
+      }
+    }
+    return { value: val, start, end: i };
+  };
+
+  while (i < objRaw.length) {
+    skipWsAndComments();
+    if (i >= objRaw.length) break;
+    const ch = objRaw[i];
+    if (ch === "{") {
+      depth++;
+      i++;
+    } else if (ch === "}") {
+      depth--;
+      i++;
+    } else if (ch === '"') {
+      const key = readString();
+      if (depth === 1 && key.value === "package") {
+        skipWsAndComments();
+        if (objRaw[i] === ":") {
+          i++;
+          skipWsAndComments();
+          if (objRaw[i] === '"') {
+            const v = readString();
+            return { start: v.start, end: v.end };
+          }
+        }
+      }
+    } else {
+      i++;
+    }
+  }
+  return null;
+}
+
+function stableJson(val: unknown): string {
+  if (val === null || typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((v) => stableJson(v)).join(",")}]`;
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(",")}}`;
+}
+
+function verifySerializedConfig(
+  output: string,
+  isJsonc: boolean,
+  originalConfig: Record<string, unknown>,
+  expectedPlugins: unknown[],
+): boolean {
+  try {
+    const parsed = (isJsonc ? JSON.parse(stripJsonc(output)) : JSON.parse(output)) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    if (!Array.isArray(parsed.plugins)) return false;
+    if (stableJson(parsed.plugins) !== stableJson(expectedPlugins)) return false;
+    const origRest: Record<string, unknown> = { ...originalConfig };
+    const nextRest: Record<string, unknown> = { ...parsed };
+    delete origRest.plugins;
+    delete nextRest.plugins;
+    return stableJson(origRest) === stableJson(nextRest);
+  } catch {
+    return false;
+  }
 }
 
 function findRootClosingBrace(raw: string): { closeIdx: number; lastTokenIdx: number; lastToken: string } | null {
@@ -246,127 +348,172 @@ function findRootClosingBrace(raw: string): { closeIdx: number; lastTokenIdx: nu
 
 /**
  * Edit only the changed elements inside `"plugins": [...]` (or insert `"plugins"` before the root `}`)
- * so top-level comments AND inline comments inside JSONC files stay completely intact.
+ * using strictly non-overlapping coordinate edits so top-level, inline, and nested comments stay intact.
+ * Re-parses and verifies the entire document before replacing `configPath` on disk.
  */
 function writeConfigWithPlugins(
   configPath: string,
   originalRaw: string,
+  originalConfig: Record<string, unknown>,
   nextPlugins: unknown[],
   editPlan?: { removeIndices: Set<number>; replaceAt?: Map<number, unknown>; append?: unknown[] },
 ): void {
+  const isJsonc = configPath.toLowerCase().endsWith(".jsonc");
   const formattedArray = JSON.stringify(nextPlugins, null, 2)
     .split("\n")
     .map((line, i) => (i === 0 ? line : `  ${line}`))
     .join("\n");
 
   const span = findPluginsArraySpan(originalRaw);
-  let output: string;
+  let output: string | null = null;
+
   if (span && editPlan) {
     const elemSpans = parseArrayElementSpans(originalRaw, span.start, span.end - 1);
-    let arrText = originalRaw.slice(span.start, span.end);
     const base = span.start;
     const ops: Array<{ start: number; end: number; text: string }> = [];
+
+    // Identify the last kept element (if any) so we know whether a dangling trailing comma must be removed
+    // or a comma must be inserted before appended elements.
+    let lastKeptIdx = -1;
+    for (let idx = elemSpans.length - 1; idx >= 0; idx--) {
+      if (!editPlan.removeIndices.has(idx)) {
+        lastKeptIdx = idx;
+        break;
+      }
+    }
+    const willAppend = !!(editPlan.append && editPlan.append.length > 0);
 
     for (let idx = 0; idx < elemSpans.length; idx++) {
       const sp = elemSpans[idx];
       if (editPlan.removeIndices.has(idx)) {
-        // Also remove leading indentation/blank line ONLY up to the newline before this element (preserving comments above it).
-        let delStart = sp.start;
-        while (delStart > base + 1 && (originalRaw[delStart - 1] === " " || originalRaw[delStart - 1] === "\t")) {
-          delStart--;
+        // Delete ONLY the exact element value token and (separately) its own comma token.
+        // Never touch surrounding comments or neighboring tokens, guaranteeing zero range overlaps!
+        ops.push({ start: sp.start - base, end: sp.end - base, text: "" });
+        if (sp.commaPos >= 0) {
+          ops.push({ start: sp.commaPos - base, end: sp.commaPos + 1 - base, text: "" });
         }
-        let delEnd = sp.commaEnd;
-        while (delEnd < span.end - 1 && (originalRaw[delEnd] === " " || originalRaw[delEnd] === "\t")) {
-          delEnd++;
-        }
-        if (originalRaw[delEnd] === "\r") delEnd++;
-        if (originalRaw[delEnd] === "\n") delEnd++;
-        ops.push({ start: delStart - base, end: delEnd - base, text: "" });
       } else if (editPlan.replaceAt?.has(idx)) {
-        ops.push({
-          start: sp.start - base,
-          end: sp.end - base,
-          text: formatPluginValue(editPlan.replaceAt.get(idx), "  "),
-        });
+        const replacementVal = editPlan.replaceAt.get(idx);
+        const origText = originalRaw.slice(sp.start, sp.end);
+        let replacedInPlace = false;
+        // When upgrading `{ "package": old, "options": { /* comments */ ... } }`, replace ONLY the `"package"` string!
+        if (
+          origText.trimStart().startsWith("{") &&
+          replacementVal &&
+          typeof replacementVal === "object" &&
+          !Array.isArray(replacementVal) &&
+          typeof (replacementVal as { package?: unknown }).package === "string"
+        ) {
+          const pkgSpan = findPackageValueSpanInObject(origText);
+          if (pkgSpan) {
+            const candidate = `${origText.slice(0, pkgSpan.start)}${JSON.stringify((replacementVal as { package: string }).package)}${origText.slice(pkgSpan.end)}`;
+            try {
+              const parsedCand = JSON.parse(stripJsonc(candidate));
+              if (stableJson(parsedCand) === stableJson(replacementVal)) {
+                ops.push({
+                  start: sp.start + pkgSpan.start - base,
+                  end: sp.start + pkgSpan.end - base,
+                  text: JSON.stringify((replacementVal as { package: string }).package),
+                });
+                replacedInPlace = true;
+              }
+            } catch {
+              // fall back to full element formatting
+            }
+          }
+        }
+        if (!replacedInPlace) {
+          ops.push({
+            start: sp.start - base,
+            end: sp.end - base,
+            text: formatPluginValue(replacementVal, "  "),
+          });
+        }
       }
     }
 
-    // Apply removals & replacements from right to left so offsets remain exact.
-    ops.sort((a, b) => b.start - a.start);
+    // Handle the comma right after `lastKeptIdx`:
+    // - If we are NOT appending and `lastKeptIdx` has a comma whose following elements were all removed, remove that comma in strict JSON.
+    // - If we ARE appending and `lastKeptIdx` has NO comma, insert `,` immediately at `lastKept.end` (BEFORE any trailing `//` comment!).
+    if (lastKeptIdx >= 0) {
+      const lastKept = elemSpans[lastKeptIdx];
+      if (!willAppend && !isJsonc && lastKept.commaPos >= 0) {
+        ops.push({ start: lastKept.commaPos - base, end: lastKept.commaPos + 1 - base, text: "" });
+      } else if (willAppend && lastKept.commaPos < 0) {
+        ops.push({ start: lastKept.end - base, end: lastKept.end - base, text: "," });
+      }
+    }
+
+    // Apply all non-overlapping ops from right to left.
+    ops.sort((a, b) => (b.start !== a.start ? b.start - a.start : b.end - a.end));
+    let arrText = originalRaw.slice(span.start, span.end);
     for (const op of ops) {
       arrText = `${arrText.slice(0, op.start)}${op.text}${arrText.slice(op.end)}`;
     }
 
-    // Append new entries cleanly before the closing `]`.
-    if (editPlan.append && editPlan.append.length > 0) {
+    // Append new entries right before the closing `]`.
+    if (willAppend && editPlan.append) {
       const closePos = arrText.lastIndexOf("]");
       const beforeClose = arrText.slice(0, closePos);
-      // Find last non-whitespace, non-comment character inside `[...` without stripping trailing commas.
-      let lastSig = "[";
-      let k = 0;
-      while (k < beforeClose.length) {
-        const ch = beforeClose[k];
-        if (/\s/.test(ch)) {
-          k++;
-        } else if (ch === "/" && beforeClose[k + 1] === "/") {
-          k += 2;
-          while (k < beforeClose.length && beforeClose[k] !== "\n") k++;
-        } else if (ch === "/" && beforeClose[k + 1] === "*") {
-          k += 2;
-          while (k < beforeClose.length && !(beforeClose[k] === "*" && beforeClose[k + 1] === "/")) k++;
-          k += 2;
-        } else if (ch === '"') {
-          k++;
-          while (k < beforeClose.length) {
-            if (beforeClose[k] === "\\") k += 2;
-            else if (beforeClose[k] === '"') {
-              k++;
-              break;
-            } else k++;
-          }
-          lastSig = '"';
-        } else {
-          lastSig = ch;
-          k++;
-        }
+      const isMultiline = beforeClose.includes("\n");
+      const serialized = editPlan.append
+        .map((item) => (isMultiline ? `  ${formatPluginValue(item, "  ")}` : formatPluginValue(item, "  ")))
+        .join(isMultiline ? ",\n" : ", ");
+      if (isMultiline) {
+        const sep = beforeClose.endsWith("\n") ? "" : "\n";
+        arrText = `${beforeClose}${sep}${serialized}\n]`;
+      } else {
+        const sep = lastKeptIdx >= 0 && !beforeClose.endsWith(" ") ? " " : "";
+        arrText = `${beforeClose}${sep}${serialized}]`;
       }
-      const isEmpty = lastSig === "[";
-      const hasTrailingComma = !isEmpty && lastSig === ",";
-      const serialized = editPlan.append.map((item) => `  ${formatPluginValue(item, "  ")}`).join(",\n");
-      const prefix = isEmpty ? "\n" : hasTrailingComma ? (beforeClose.endsWith("\n") ? "" : "\n") : ",\n";
-      arrText = `${beforeClose}${prefix}${serialized}\n]`;
     }
 
-    // Clean any stray comma before `]` introduced by removing the last element if JSON (not JSONC) or keep valid JSONC.
-    if (!configPath.toLowerCase().endsWith(".jsonc")) {
-      try {
-        JSON.parse(arrText);
-      } catch {
-        arrText = stripJsonc(arrText);
-      }
+    // Tidy empty array `[   ]` -> `[]` (only if no comments exist inside).
+    const inner = arrText.slice(1, -1);
+    if (inner.trim() === "") {
+      arrText = "[]";
     }
-    output = `${originalRaw.slice(0, span.start)}${arrText}${originalRaw.slice(span.end)}`;
-  } else if (span) {
-    output = `${originalRaw.slice(0, span.start)}${formattedArray}${originalRaw.slice(span.end)}`;
-  } else if (originalRaw.trim()) {
+
+    const candidate = `${originalRaw.slice(0, span.start)}${arrText}${originalRaw.slice(span.end)}`;
+    if (verifySerializedConfig(candidate, isJsonc, originalConfig, nextPlugins)) {
+      output = candidate;
+    }
+  }
+
+  // Fallback 1: replace only the `"plugins": [...]` span cleanly (preserves outer comments).
+  if (!output && span) {
+    const candidate = `${originalRaw.slice(0, span.start)}${formattedArray}${originalRaw.slice(span.end)}`;
+    if (verifySerializedConfig(candidate, isJsonc, originalConfig, nextPlugins)) {
+      output = candidate;
+    }
+  }
+
+  // Fallback 2: insert `"plugins"` before root `}` when no `"plugins"` key existed (preserves top comments).
+  if (!output && !span && originalRaw.trim()) {
     const rootInfo = findRootClosingBrace(originalRaw);
     if (rootInfo) {
       const needsComma = rootInfo.lastToken !== "{" && rootInfo.lastToken !== ",";
       const insertAt = needsComma ? rootInfo.lastTokenIdx + 1 : rootInfo.closeIdx;
-      if (needsComma) {
-        output = `${originalRaw.slice(0, insertAt)},${originalRaw.slice(insertAt, rootInfo.closeIdx)}  "plugins": ${formattedArray}\n${originalRaw.slice(rootInfo.closeIdx)}`;
-      } else {
-        const beforeClose = originalRaw.slice(0, rootInfo.closeIdx);
-        const pad = beforeClose.endsWith("\n") || beforeClose.endsWith("{") ? "\n" : "\n";
-        output = `${beforeClose}${beforeClose.endsWith("\n") ? "" : pad}  "plugins": ${formattedArray}\n${originalRaw.slice(rootInfo.closeIdx)}`;
+      const candidate = needsComma
+        ? `${originalRaw.slice(0, insertAt)},${originalRaw.slice(insertAt, rootInfo.closeIdx)}  "plugins": ${formattedArray}\n${originalRaw.slice(rootInfo.closeIdx)}`
+        : `${originalRaw.slice(0, rootInfo.closeIdx)}${originalRaw.slice(0, rootInfo.closeIdx).endsWith("\n") ? "" : "\n"}  "plugins": ${formattedArray}\n${originalRaw.slice(rootInfo.closeIdx)}`;
+      if (verifySerializedConfig(candidate, isJsonc, originalConfig, nextPlugins)) {
+        output = candidate;
       }
-    } else {
-      const parsed = JSON.parse(stripJsonc(originalRaw)) as Record<string, unknown>;
-      parsed.plugins = nextPlugins;
-      output = `${JSON.stringify(parsed, null, 2)}\n`;
     }
-  } else {
-    output = `${JSON.stringify({ plugins: nextPlugins }, null, 2)}\n`;
+  }
+
+  // Fallback 3: full JSON serialization from parsed object.
+  if (!output) {
+    const merged: Record<string, unknown> = { ...originalConfig, plugins: nextPlugins };
+    const candidate = `${JSON.stringify(merged, null, 2)}\n`;
+    if (verifySerializedConfig(candidate, isJsonc, originalConfig, nextPlugins)) {
+      output = candidate;
+    }
+  }
+
+  if (!output) {
+    throw new Error(`Refused to write ${configPath}: post-edit JSON validation failed; original file untouched.`);
   }
 
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
@@ -659,7 +806,12 @@ function cmdInstall(args: string[]): void {
     fs.copyFileSync(configPath, backup);
     console.log(`Backup written: ${backup}`);
   }
-  writeConfigWithPlugins(configPath, originalRaw, filtered, { removeIndices, replaceAt, append });
+  try {
+    writeConfigWithPlugins(configPath, originalRaw, config, filtered, { removeIndices, replaceAt, append });
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
   writeInstalledSpecMarker(explicitSpec ?? null);
   console.log(`Installed "${spec}" into ${configPath}`);
   if (removedLegacy) {
@@ -715,12 +867,20 @@ function cmdUninstall(args: string[]): void {
     }
     next.push(e);
   }
-  writeInstalledSpecMarker(null);
   if (removeIndices.size === 0) {
+    writeInstalledSpecMarker(null);
     console.log("Plugin was not present in global config.");
     return;
   }
-  writeConfigWithPlugins(configPath, originalRaw, next, { removeIndices });
+  const backup = `${configPath}.bak-before-history-fts-${Date.now()}`;
+  fs.copyFileSync(configPath, backup);
+  try {
+    writeConfigWithPlugins(configPath, originalRaw, config, next, { removeIndices });
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+  writeInstalledSpecMarker(null);
   console.log(`Removed ${PKG.name} from ${configPath} (index and settings files kept on disk).`);
 }
 
@@ -888,6 +1048,10 @@ if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
 } else if (cmd === "uninstall") {
   cmdUninstall(rest);
 } else if (cmd === "status") {
+  if (rest.length > 0) {
+    console.error(`Unknown option for status: "${rest[0]}".`);
+    process.exit(1);
+  }
   const store = new HistoryFtsStore();
   try {
     console.log(formatStatsText(store.getStats()));

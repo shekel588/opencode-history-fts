@@ -164,6 +164,13 @@ export function extractGuaranteedLiteral(pattern: string): string | null {
         i = close >= 0 ? close : pattern.length;
       } else if (next === "c") {
         i += 2;
+      } else if (next >= "0" && next <= "9") {
+        // Consume octal escapes (\141, \012) and multi-digit backreferences (\10, \12) completely
+        // so trailing digits are never misread as guaranteed literal characters.
+        i += 1;
+        while (i + 1 < pattern.length && pattern[i + 1] >= "0" && pattern[i + 1] <= "9") {
+          i++;
+        }
       } else {
         i += 1;
       }

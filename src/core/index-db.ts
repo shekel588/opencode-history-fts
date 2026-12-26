@@ -13,18 +13,19 @@ import type { RebuildWorkerRequest, RebuildWorkerResponse } from "./rebuild-work
 import { loadSettings, saveSettings } from "./settings.ts";
 import {
   buildStagingIndex,
-  collectV2TableStats,
+  collectV2TableSignatures,
   computeSourceIdentity,
   computeV1Signature,
   detectSourceSchemaFromDb,
+  ensureSessionSyncSchema,
   INDEX_SCHEMA_VERSION,
   publishStagingViaWal,
+  SESSION_SYNC_UPSERT_SQL,
   sessionMetaSig,
   settingsFingerprint,
   TABLES_DDL,
   TRIGGERS_DDL,
   type SourceSchema,
-  type TableSessionStat,
 } from "./staging.ts";
 import type { HistoryFtsSettings, IndexStats, IndexSyncResult } from "./types.ts";
 
@@ -353,36 +354,38 @@ export class HistoryFtsStore {
       }
       const staging = this.stagingPath();
       const workerUrl = new URL("./rebuild-worker.ts", import.meta.url).href;
-      const worker = new Worker(workerUrl);
+      let worker: Worker | null = null;
       let reqId = 0;
 
-      const callWorker = (
-        msg:
-          | Omit<Extract<RebuildWorkerRequest, { action: "build" }>, "id">
-          | Omit<Extract<RebuildWorkerRequest, { action: "publish-wal" }>, "id">,
-      ): Promise<RebuildWorkerResponse> =>
-        new Promise((resolve, reject) => {
-          const id = ++reqId;
-          const onMessage = (event: MessageEvent<RebuildWorkerResponse>) => {
-            if (event.data.id !== id) return;
-            cleanup();
-            if (event.data.ok) resolve(event.data);
-            else reject(new Error(event.data.error));
-          };
-          const onError = (err: ErrorEvent | Error) => {
-            cleanup();
-            reject(err instanceof Error ? err : new Error(String(err.message ?? err)));
-          };
-          const cleanup = () => {
-            worker.removeEventListener("message", onMessage as EventListener);
-            worker.removeEventListener("error", onError as EventListener);
-          };
-          worker.addEventListener("message", onMessage as EventListener);
-          worker.addEventListener("error", onError as EventListener);
-          worker.postMessage({ ...msg, id } as RebuildWorkerRequest);
-        });
-
       try {
+        worker = new Worker(workerUrl);
+        const activeWorker = worker;
+        const callWorker = (
+          msg:
+            | Omit<Extract<RebuildWorkerRequest, { action: "build" }>, "id">
+            | Omit<Extract<RebuildWorkerRequest, { action: "publish-wal" }>, "id">,
+        ): Promise<RebuildWorkerResponse> =>
+          new Promise((resolve, reject) => {
+            const id = ++reqId;
+            const onMessage = (event: MessageEvent<RebuildWorkerResponse>) => {
+              if (event.data.id !== id) return;
+              cleanup();
+              if (event.data.ok) resolve(event.data);
+              else reject(new Error(event.data.error));
+            };
+            const onError = (err: ErrorEvent | Error) => {
+              cleanup();
+              reject(err instanceof Error ? err : new Error(String(err.message ?? err)));
+            };
+            const cleanup = () => {
+              activeWorker.removeEventListener("message", onMessage as EventListener);
+              activeWorker.removeEventListener("error", onError as EventListener);
+            };
+            activeWorker.addEventListener("message", onMessage as EventListener);
+            activeWorker.addEventListener("error", onError as EventListener);
+            activeWorker.postMessage({ ...msg, id } as RebuildWorkerRequest);
+          });
+
         const buildResp = await callWorker({
           action: "build",
           sourceDbPath: this.sourceDbPath,
@@ -417,7 +420,7 @@ export class HistoryFtsStore {
         throw err;
       } finally {
         try {
-          worker.terminate();
+          worker?.terminate();
         } catch {
           // ignore
         }
@@ -447,8 +450,10 @@ export class HistoryFtsStore {
     const storedIdentity = this.getMeta(idx, "source_identity");
     const lastSyncedAt = Number(this.getMeta(idx, "last_synced_at") ?? "0");
     const currentIdentity = computeSourceIdentity(src, this.sourceDbPath, schema);
+    const hasSyncSchema = ensureSessionSyncSchema(idx);
 
     return (
+      !hasSyncSchema ||
       lastSyncedAt === 0 ||
       storedFp !== settingsFingerprint(settings) ||
       storedSchema !== schema ||
@@ -703,11 +708,7 @@ export class HistoryFtsStore {
       };
     }
 
-    const lastSessionUpdated = Number(this.getMeta(idx, "last_session_updated") ?? "0");
-    const lastMsgUpdated = Number(this.getMeta(idx, "last_msg_updated") ?? "0");
-    const lastPartUpdated = Number(this.getMeta(idx, "last_part_updated") ?? "0");
-
-    // Pin a single consistent WAL read snapshot on `src` across metadata, per-session aggregates,
+    // Pin a single consistent WAL read snapshot on `src` across metadata, per-session content signatures,
     // and dirty session extraction. Never cache `dvAfter` if a concurrent write lands mid-sync!
     src.exec("BEGIN;");
     let srcInTx = true;
@@ -729,34 +730,21 @@ export class HistoryFtsStore {
         if (s.timeUpdated > curMaxSessionUpdated) curMaxSessionUpdated = s.timeUpdated;
       }
 
-      // Per-session exact stats via covering/header-only queries (never reads overflow data pages!).
-      const msgStats = collectV2TableStats(src, "session_message");
-      const partStats =
+      // Stream exact 128-bit Wyhash content signatures per session (no GROUP BY sort, zero blind spots).
+      const msgSigs = collectV2TableSignatures(src, "session_message");
+      const partSigs =
         schema === "v2-parts"
-          ? collectV2TableStats(src, "session_part")
-          : new Map<string, TableSessionStat>();
+          ? collectV2TableSignatures(src, "session_part")
+          : new Map<string, string>();
 
-      // Load previous per-session sync watermarks from `session_sync`.
+      // Load previous per-session sync signatures from `session_sync`.
       const prevSyncRows = idx
-        .query(
-          `SELECT session_id, meta_sig,
-                  msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
-                  part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
-           FROM session_sync`,
-        )
+        .query("SELECT session_id, meta_sig, msg_sig, part_sig FROM session_sync")
         .all() as Array<{
         session_id: string;
         meta_sig: string;
-        msg_count: number;
-        msg_max_rowid: number;
-        msg_sum_rowid: number;
-        msg_sum_upd: number;
-        msg_sum_bytes: number;
-        part_count: number;
-        part_max_rowid: number;
-        part_sum_rowid: number;
-        part_sum_upd: number;
-        part_sum_bytes: number;
+        msg_sig: string;
+        part_sig: string;
       }>;
 
       const prevSync = new Map<string, (typeof prevSyncRows)[number]>();
@@ -770,73 +758,21 @@ export class HistoryFtsStore {
         }
       }
 
-      // Diff every live session against its exact stored tuple (meta + raw message stats + raw part stats).
-      // Works identically whether rows were added, deleted, swapped across sessions, edited below global
-      // watermark, or excluded (e.g. reasoning) — touching ONLY sessions that actually changed!
+      // Diff every live session against its stored content signature (meta + messages + parts).
+      // Catches equal-length/same-timestamp edits, deletes, swaps, moves, renames, and excluded parts cleanly.
       for (const meta of sessions.values()) {
         const prev = prevSync.get(meta.id);
-        const ms = msgStats.get(meta.id);
-        const ps = partStats.get(meta.id);
-        const mCount = ms?.count ?? 0;
-        const mMax = ms?.maxRowId ?? 0;
-        const mSumR = ms?.sumRowId ?? 0;
-        const mSumU = ms?.sumUpd ?? 0;
-        const mSumB = ms?.sumBytes ?? 0;
-        const pCount = ps?.count ?? 0;
-        const pMax = ps?.maxRowId ?? 0;
-        const pSumR = ps?.sumRowId ?? 0;
-        const pSumU = ps?.sumUpd ?? 0;
-        const pSumB = ps?.sumBytes ?? 0;
-        const sig = sessionMetaSig(meta);
+        const mSig = msgSigs.get(meta.id) ?? "0:0:0";
+        const pSig = partSigs.get(meta.id) ?? "0:0:0";
+        const metaSig = sessionMetaSig(meta);
 
         if (
           !prev ||
-          prev.meta_sig !== sig ||
-          prev.msg_count !== mCount ||
-          prev.msg_max_rowid !== mMax ||
-          prev.msg_sum_rowid !== mSumR ||
-          prev.msg_sum_upd !== mSumU ||
-          prev.msg_sum_bytes !== mSumB ||
-          prev.part_count !== pCount ||
-          prev.part_max_rowid !== pMax ||
-          prev.part_sum_rowid !== pSumR ||
-          prev.part_sum_upd !== pSumU ||
-          prev.part_sum_bytes !== pSumB
+          prev.meta_sig !== metaSig ||
+          prev.msg_sig !== mSig ||
+          prev.part_sig !== pSig
         ) {
           dirtySessionIds.add(meta.id);
-        }
-      }
-
-      // Edge-case guard: if SQLite `data_version` changed yet NO session's counts/rowids/timestamps/byte-lengths
-      // changed (e.g., an in-place same-byte-length overwrite at the exact same timestamp!), inspect sessions at the
-      // boundary timestamp so we never miss same-length same-timestamp edits.
-      if (deletedSessionIds.length === 0 && dirtySessionIds.size === 0) {
-        for (const meta of sessions.values()) {
-          if (lastSessionUpdated > 0 && meta.timeUpdated >= lastSessionUpdated) {
-            dirtySessionIds.add(meta.id);
-          }
-        }
-        if (lastMsgUpdated > 0) {
-          const rows = src
-            .query(
-              `SELECT DISTINCT session_id FROM session_message
-               WHERE COALESCE(time_updated, time_created) >= ?`,
-            )
-            .all(lastMsgUpdated) as Array<{ session_id: string }>;
-          for (const r of rows) {
-            if (sessions.has(r.session_id)) dirtySessionIds.add(r.session_id);
-          }
-        }
-        if (schema === "v2-parts" && lastPartUpdated > 0) {
-          const rows = src
-            .query(
-              `SELECT DISTINCT session_id FROM session_part
-               WHERE COALESCE(time_updated, time_created) >= ?`,
-            )
-            .all(lastPartUpdated) as Array<{ session_id: string }>;
-          for (const r of rows) {
-            if (sessions.has(r.session_id)) dirtySessionIds.add(r.session_id);
-          }
         }
       }
 
@@ -855,38 +791,13 @@ export class HistoryFtsStore {
         };
       }
 
-      let curMaxMsgRowId = 0;
-      let curMsgCount = 0;
-      for (const ms of msgStats.values()) {
-        curMsgCount += ms.count;
-        if (ms.maxRowId > curMaxMsgRowId) curMaxMsgRowId = ms.maxRowId;
-      }
-      let curMaxPartRowId = 0;
-      let curPartCount = 0;
-      for (const ps of partStats.values()) {
-        curPartCount += ps.count;
-        if (ps.maxRowId > curMaxPartRowId) curMaxPartRowId = ps.maxRowId;
-      }
-      const curMaxMsgUpdated = (
-        src
-          .query("SELECT COALESCE(MAX(COALESCE(time_updated, time_created)), 0) AS u FROM session_message")
-          .get() as { u: number }
-      ).u;
-      const curMaxPartUpdated =
-        schema === "v2-parts"
-          ? (
-              src
-                .query("SELECT COALESCE(MAX(COALESCE(time_updated, time_created)), 0) AS u FROM session_part")
-                .get() as { u: number }
-            ).u
-          : 0;
-
       const upsertStmt = idx.prepare(`
         INSERT INTO docs(
           doc_key, session_id, project_id, directory, session_title,
           message_id, role, part_type, tool_name, ts, content
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(doc_key) DO UPDATE SET
+          session_id = excluded.session_id,
           project_id = excluded.project_id,
           directory = excluded.directory,
           session_title = excluded.session_title,
@@ -896,7 +807,8 @@ export class HistoryFtsStore {
           tool_name = excluded.tool_name,
           ts = excluded.ts,
           content = excluded.content
-        WHERE docs.project_id != excluded.project_id
+        WHERE docs.session_id != excluded.session_id
+           OR docs.project_id != excluded.project_id
            OR docs.directory != excluded.directory
            OR docs.session_title != excluded.session_title
            OR docs.role != excluded.role
@@ -907,52 +819,61 @@ export class HistoryFtsStore {
       `);
       const deleteSessionStmt = idx.prepare("DELETE FROM docs WHERE session_id = ?");
       const deleteSessionSyncStmt = idx.prepare("DELETE FROM session_sync WHERE session_id = ?");
-      const upsertSessionSyncStmt = idx.prepare(`
-        INSERT INTO session_sync(
-          session_id, meta_sig,
-          msg_count, msg_max_rowid, msg_sum_rowid, msg_sum_upd, msg_sum_bytes,
-          part_count, part_max_rowid, part_sum_rowid, part_sum_upd, part_sum_bytes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET
-          meta_sig = excluded.meta_sig,
-          msg_count = excluded.msg_count,
-          msg_max_rowid = excluded.msg_max_rowid,
-          msg_sum_rowid = excluded.msg_sum_rowid,
-          msg_sum_upd = excluded.msg_sum_upd,
-          msg_sum_bytes = excluded.msg_sum_bytes,
-          part_count = excluded.part_count,
-          part_max_rowid = excluded.part_max_rowid,
-          part_sum_rowid = excluded.part_sum_rowid,
-          part_sum_upd = excluded.part_sum_upd,
-          part_sum_bytes = excluded.part_sum_bytes
-      `);
+      const upsertSessionSyncStmt = idx.prepare(SESSION_SYNC_UPSERT_SQL);
       const deleteDocKeyStmt = idx.prepare("DELETE FROM docs WHERE doc_key = ?");
       const existingKeysStmt = idx.prepare("SELECT doc_key FROM docs WHERE session_id = ?");
+
+      // Pre-extract all dirty sessions from the pinned `src` snapshot and compute the union of surviving keys
+      // so moving a message between two dirty sessions never deletes the moved doc regardless of iteration order.
+      const dirtyExtracted = new Map<string, { meta: SessionMeta; docs: ExtractedDoc[] }>();
+      const allDirtyFreshKeys = new Set<string>();
+      for (const sid of dirtySessionIds) {
+        const meta = sessions.get(sid);
+        if (!meta) continue;
+        const freshDocs = this.extractAllDocsForSession(src, meta, settings, schema);
+        dirtyExtracted.set(sid, { meta, docs: freshDocs });
+        for (const d of freshDocs) allDirtyFreshKeys.add(d.docKey);
+      }
 
       let docsUpserted = 0;
       let docsDeleted = 0;
 
       idx.exec("BEGIN IMMEDIATE;");
       try {
-        // 1. Prune completely deleted sessions.
+        // 1. Prune completely deleted sessions (keep any doc_key that moved into a live dirty session).
         for (const sid of deletedSessionIds) {
-          docsDeleted += deleteSessionStmt.run(sid).changes;
+          const existingRows = existingKeysStmt.all(sid) as Array<{ doc_key: string }>;
+          let hasMoved = false;
+          for (const ex of existingRows) {
+            if (allDirtyFreshKeys.has(ex.doc_key)) {
+              hasMoved = true;
+              break;
+            }
+          }
+          if (!hasMoved) {
+            docsDeleted += deleteSessionStmt.run(sid).changes;
+          } else {
+            for (const ex of existingRows) {
+              if (!allDirtyFreshKeys.has(ex.doc_key)) {
+                docsDeleted += deleteDocKeyStmt.run(ex.doc_key).changes;
+              }
+            }
+          }
           deleteSessionSyncStmt.run(sid);
         }
 
-        // 2. Reconcile each dirty session atomically from the pinned `src` snapshot.
-        for (const sid of dirtySessionIds) {
-          const meta = sessions.get(sid);
-          if (!meta) continue;
-          const freshDocs = this.extractAllDocsForSession(src, meta, settings, schema);
-          const freshKeys = new Set(freshDocs.map((d) => d.docKey));
+        // 2. Delete vanished doc_keys from dirty sessions BEFORE upserting (skips keys moved to another dirty session).
+        for (const sid of dirtyExtracted.keys()) {
           const existingRows = existingKeysStmt.all(sid) as Array<{ doc_key: string }>;
-
           for (const ex of existingRows) {
-            if (!freshKeys.has(ex.doc_key)) {
+            if (!allDirtyFreshKeys.has(ex.doc_key)) {
               docsDeleted += deleteDocKeyStmt.run(ex.doc_key).changes;
             }
           }
+        }
+
+        // 3. Upsert all fresh docs (including updating `session_id` on moved docs) and update `session_sync`.
+        for (const [sid, { meta, docs: freshDocs }] of dirtyExtracted) {
           for (const d of freshDocs) {
             docsUpserted += upsertStmt.run(
               d.docKey,
@@ -968,32 +889,16 @@ export class HistoryFtsStore {
               d.content,
             ).changes;
           }
-          const ms = msgStats.get(sid);
-          const ps = partStats.get(sid);
           upsertSessionSyncStmt.run(
             sid,
             sessionMetaSig(meta),
-            ms?.count ?? 0,
-            ms?.maxRowId ?? 0,
-            ms?.sumRowId ?? 0,
-            ms?.sumUpd ?? 0,
-            ms?.sumBytes ?? 0,
-            ps?.count ?? 0,
-            ps?.maxRowId ?? 0,
-            ps?.sumRowId ?? 0,
-            ps?.sumUpd ?? 0,
-            ps?.sumBytes ?? 0,
+            msgSigs.get(sid) ?? "0:0:0",
+            partSigs.get(sid) ?? "0:0:0",
           );
         }
 
         this.setMeta(idx, "last_session_updated", String(curMaxSessionUpdated));
         this.setMeta(idx, "last_session_count", String(curSessionCount));
-        this.setMeta(idx, "last_msg_rowid", String(curMaxMsgRowId));
-        this.setMeta(idx, "last_msg_count", String(curMsgCount));
-        this.setMeta(idx, "last_msg_updated", String(curMaxMsgUpdated));
-        this.setMeta(idx, "last_part_rowid", String(curMaxPartRowId));
-        this.setMeta(idx, "last_part_count", String(curPartCount));
-        this.setMeta(idx, "last_part_updated", String(curMaxPartUpdated));
         this.setMeta(idx, "last_synced_at", String(Date.now()));
         idx.exec("COMMIT;");
       } catch (err) {

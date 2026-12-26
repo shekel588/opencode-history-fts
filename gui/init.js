@@ -215,7 +215,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const t = (key) => (isRu() ? STRINGS.ru[key] : STRINGS.en[key]);
 
   /** @type {{
-   *   project: { directory: string; server?: string } | undefined;
+   *   project: { directory?: string; server?: string } | undefined;
    *   routedSessionId: string | null;
    *   routeKey: string;
    *   stats: any;
@@ -252,6 +252,8 @@ module.exports = plugin.defineWindow((ctx) => {
   };
 
   let searchSeq = 0;
+  let statsSeq = 0;
+  let scopePinnedByUser = false;
   /** @type {any} */
   let debounceTimer = null;
 
@@ -272,14 +274,19 @@ module.exports = plugin.defineWindow((ctx) => {
     const s = Sessions.Routed();
     const prevRouteKey = state.routeKey;
     state.routedSessionId = s?.id || null;
-    if (s && s.directory) state.project = { directory: s.directory, server: s.serverId };
-    else if (Composer.Active() && Composer.Directory()) {
+    if (s && s.directory) {
+      state.project = { directory: s.directory, server: s.serverId };
+    } else if (Composer.Active() && Composer.Directory()) {
       state.project = { directory: Composer.Directory(), server: Servers.Current() ?? undefined };
+    } else {
+      state.project = { directory: undefined, server: Servers.Current() ?? undefined };
     }
     const nextRouteKey = `${state.project?.server || "local"}|${state.project?.directory || ""}|${state.routedSessionId || ""}`;
     state.routeKey = nextRouteKey;
-    // Always invalidate (including in-flight RPCs!) whenever server, directory, or session changes.
+    // Always invalidate results, in-flight search RPCs, AND in-flight stats RPCs whenever route changes.
     if (prevRouteKey && prevRouteKey !== nextRouteKey) {
+      statsSeq++;
+      state.statsLoading = false;
       invalidateResults();
     }
   }
@@ -332,18 +339,28 @@ module.exports = plugin.defineWindow((ctx) => {
     });
   }
 
-  async function loadStats() {
+  /** @param {{ applyScope?: boolean }} [opts] */
+  async function loadStats(opts) {
     if (state.statsLoading || !Server.IsLive()) return;
+    const seq = ++statsSeq;
+    const reqRouteKey = state.routeKey;
     state.statsAttempted = true;
     state.statsLoading = true;
     state.statsError = null;
     changed.Fire();
     try {
       const stats = await rpc("stats", {});
+      if (seq !== statsSeq || reqRouteKey !== state.routeKey) return;
       state.stats = stats;
       if (stats?.settings) {
         const ds = stats.settings.defaultScope;
-        state.scope = ds === "project" || ds === "session" ? ds : "all";
+        const nextScope = ds === "project" || ds === "session" ? ds : "all";
+        if (!scopePinnedByUser || opts?.applyScope) {
+          if (state.scope !== nextScope) {
+            state.scope = nextScope;
+            invalidateResults();
+          }
+        }
         if (typeof stats.settings.replaceNativeShortcut === "boolean") {
           if (prefs) prefs.Set({ replaceNativeShortcut: stats.settings.replaceNativeShortcut });
           if (stats.settings.replaceNativeShortcut !== registeredWithBind) {
@@ -352,10 +369,13 @@ module.exports = plugin.defineWindow((ctx) => {
         }
       }
     } catch (err) {
+      if (seq !== statsSeq || reqRouteKey !== state.routeKey) return;
       state.statsError = err instanceof Error ? err.message : String(err);
     } finally {
-      state.statsLoading = false;
-      changed.Fire();
+      if (seq === statsSeq) {
+        state.statsLoading = false;
+        changed.Fire();
+      }
     }
   }
 
@@ -383,7 +403,10 @@ module.exports = plugin.defineWindow((ctx) => {
           ? `${t("rebuiltOk")} (${res.sync.totalDocs} docs, ${res.sync.elapsedMs} ms)`
           : t("savedOk"),
       );
-      await loadStats();
+      const applyScope =
+        patch.defaultScope !== undefined || patch.searchAllProjectsByDefault !== undefined;
+      if (applyScope) scopePinnedByUser = false;
+      await loadStats({ applyScope });
     } catch (err) {
       Toast.Error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -413,6 +436,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
   /** @param {string} [explicit] */
   async function runSearch(explicit) {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
     const q = (explicit !== undefined ? explicit : queryEditor.Text()).trim();
     if (!q) {
       invalidateResults();
@@ -538,6 +565,7 @@ module.exports = plugin.defineWindow((ctx) => {
           { value: "session", label: t("scopeSession") },
         ],
         onChange: (ev) => {
+          scopePinnedByUser = true;
           state.scope = ev.value === "project" ? "project" : ev.value === "session" ? "session" : "all";
           invalidateResults();
           changed.Fire();

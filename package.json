@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "opencode-history-fts",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Instant SQLite FTS5 trigram full-text search across OpenCode conversation history — Server tools, TUI dialog, Desktop GUI settings & panel, and CLI.",
   "keywords": [
     "opencode",
