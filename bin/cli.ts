@@ -1,32 +1,15 @@
 #!/usr/bin/env bun
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-  installPluginConfig,
-  isCustomLocalMatch as isCustomLocalMatchForPkg,
-  parseSafeLocalFileUrl,
-  uninstallPluginConfig,
-  validateConfigFiles,
-} from "../src/cli/config-edit.ts";
-import { formatSearchMarkdown, formatStatsText } from "../src/core/format.ts";
+import { fileURLToPath } from "node:url";
+import { isManagedCorruptFileName, isManagedStagingFileName } from "../src/core/artifacts.ts";
 import { isAbandonedLock } from "../src/core/file-lock.ts";
+import { formatSearchMarkdown, formatStatsText } from "../src/core/format.ts";
 import { HistoryFtsStore } from "../src/core/index-db.ts";
-import {
-  getAllGlobalOpencodeConfigPaths,
-  getGlobalOpencodeConfigPath,
-  getIndexDbPath,
-  getSettingsPath,
-} from "../src/core/paths.ts";
+import { getIndexDbPath, getSettingsPath } from "../src/core/paths.ts";
 import { parseDateRange, searchHistory, validateSafeRegex } from "../src/core/search.ts";
 import { stripBom, VALID_SETTING_KEYS } from "../src/core/settings.ts";
-import {
-  isManagedCorruptFileName,
-  isManagedStagingFileName,
-} from "../src/core/staging.ts";
 import type { HistoryFtsSettings } from "../src/core/types.ts";
-
-export { parseSafeLocalFileUrl };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, "..");
@@ -35,32 +18,18 @@ const PKG = JSON.parse(stripBom(fs.readFileSync(path.join(PKG_ROOT, "package.jso
   version: string;
 };
 
-export function isCustomLocalMatch(entry: unknown): boolean {
-  return isCustomLocalMatchForPkg(entry, PKG.name);
-}
-
-function defaultInstallSpec(): string {
-  const norm = PKG_ROOT.replace(/\\/g, "/");
-  if (!norm.includes("/node_modules/")) {
-    return pathToFileURL(PKG_ROOT).href;
-  }
-  return PKG.name;
-}
-
 function printHelp(): void {
   console.log(`${PKG.name} v${PKG.version} — Instant FTS5 trigram history search for OpenCode
+
+INSTALLATION (managed by OpenCode):
+  opencode plugin add ${PKG.name}
+  opencode plugin remove ${PKG.name}
+  (For local development, add this directory path to "plugins" in opencode.jsonc.)
 
 USAGE:
   opencode-history-fts <command> [options]
 
 COMMANDS:
-  install [--spec <pkg|file://>] [--keep-legacy] [--no-index]
-      Add plugin to global opencode.json / opencode.jsonc, remove legacy opencode-history-search-v2
-      (unless --keep-legacy), preserve existing plugin options, and build the initial FTS5 index.
-  uninstall [--spec <pkg|file://>] [--purge]
-      Remove this plugin from global opencode.json / opencode.jsonc (index and settings files remain
-      on disk unless --purge is passed). --purge removes only history-fts.db (-wal/-shm),
-      history-fts.json, and plugin-generated .staging-* / .corrupt-* artifacts; unrelated files are kept.
   status
       Show source DB schema, FTS5 index metrics (including WAL), and active settings.
   reindex [--incremental]
@@ -69,80 +38,13 @@ COMMANDS:
       Run an instant FTS5 search from the terminal.
   config [key=value ...]
       Print or update settings (${[...VALID_SETTING_KEYS].join(", ")}).
+  purge
+      Remove plugin-owned data files only: history-fts.db (-wal/-shm), history-fts.json,
+      abandoned settings lock, and plugin-generated .staging-* / .corrupt-* artifacts.
+      Unrelated files are preserved. Refuses to run while an index rebuild is active.
   --version, -v
       Print version.
 `);
-}
-
-function cmdInstall(args: string[]): number {
-  let keepLegacy = false;
-  let noIndex = false;
-  let explicitSpec: string | undefined;
-
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--keep-legacy") {
-      keepLegacy = true;
-    } else if (a === "--no-index") {
-      noIndex = true;
-    } else if (a === "--spec") {
-      const val = args[++i]?.trim();
-      if (!val || val.startsWith("-")) {
-        console.error(`Invalid or missing value for --spec: "${val ?? ""}".`);
-        return 1;
-      }
-      explicitSpec = val;
-    } else {
-      console.error(`Unknown option for install: "${a}".`);
-      return 1;
-    }
-  }
-
-  const spec = explicitSpec ?? defaultInstallSpec();
-
-  // Fail fast if an existing config file is unreadable or syntactically broken BEFORE running a long
-  // index build. Read errors (e.g. a file briefly locked by an editor) are reported as such, not as syntax errors.
-  try {
-    validateConfigFiles(getAllGlobalOpencodeConfigPaths());
-  } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
-    return 1;
-  }
-
-  // Build index BEFORE editing opencode.json / opencode.jsonc so OpenCode's file watcher sees a ready index.
-  if (!noIndex) {
-    const store = new HistoryFtsStore();
-    try {
-      const res = store.rebuild();
-      console.log(
-        `Built FTS5 index: ${res.totalDocs.toLocaleString()} docs across ${res.sessionsScanned} sessions in ${res.elapsedMs} ms.`,
-      );
-    } finally {
-      store.close();
-    }
-  }
-
-  try {
-    const { appliedPath, removedLegacy, notes } = installPluginConfig({
-      globalConfigPath: getGlobalOpencodeConfigPath(),
-      allConfigPaths: [...getAllGlobalOpencodeConfigPaths()],
-      spec,
-      explicitSpec,
-      defaultSpec: defaultInstallSpec(),
-      pkgName: PKG.name,
-      keepLegacy,
-      announceBackup: true,
-    });
-    for (const note of notes) console.error(note);
-    console.log(`Installed "${spec}" into ${appliedPath}`);
-    if (removedLegacy) {
-      console.log("Removed legacy opencode-history-search-v2 entry.");
-    }
-    return 0;
-  } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
-    return 1;
-  }
 }
 
 export function purgePluginDataFiles(): { ok: boolean; busy: boolean; remaining: string[] } {
@@ -150,11 +52,11 @@ export function purgePluginDataFiles(): { ok: boolean; busy: boolean; remaining:
   const settingsFile = getSettingsPath();
   const store = new HistoryFtsStore({ indexDbPath: indexDb, settingsPath: settingsFile });
 
-  // Coordinate via the EXACT SAME PID+token lock as rebuild/sync — NEVER unlink another process's active lock!
+  // Coordinate via the exact same PID+token lock as rebuild/sync — never unlink an active lock.
   if (!store.tryAcquireExternalLock()) {
     store.close();
     console.error(
-      "Error: cannot purge index files while an index rebuild/sync is in progress (busy). Wait for indexing to finish or close OpenCode, then re-run `uninstall --purge`.",
+      "Error: cannot purge index files while an index rebuild/sync is in progress (busy). Wait for indexing to finish or close OpenCode, then re-run `opencode-history-fts purge`.",
     );
     return { ok: false, busy: true, remaining: [indexDb, `${indexDb}.lock`] };
   }
@@ -202,77 +104,14 @@ export function purgePluginDataFiles(): { ok: boolean; busy: boolean; remaining:
   return { ok: true, busy: false, remaining: [] };
 }
 
-function cmdUninstall(args: string[]): number {
-  let explicitSpec: string | undefined;
-  let purge = false;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--spec") {
-      const val = args[++i]?.trim();
-      if (!val || val.startsWith("-")) {
-        console.error(`Invalid or missing value for --spec: "${val ?? ""}".`);
-        return 1;
-      }
-      explicitSpec = val;
-    } else if (a === "--purge") {
-      purge = true;
-    } else {
-      console.error(`Unknown option for uninstall: "${a}".`);
-      return 1;
-    }
-  }
-
-  let existingPaths: string[];
-  let modifiedPaths: string[];
-  try {
-    const res = uninstallPluginConfig({
-      globalConfigPath: getGlobalOpencodeConfigPath(),
-      allConfigPaths: [...getAllGlobalOpencodeConfigPaths()],
-      explicitSpec,
-      defaultSpec: defaultInstallSpec(),
-      pkgName: PKG.name,
-    });
-    existingPaths = res.existingPaths;
-    modifiedPaths = res.modifiedPaths;
-    for (const note of res.notes) console.error(note);
-  } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
+function cmdPurge(args: string[]): number {
+  if (args.length > 0) {
+    console.error(`Unknown option for purge: "${args[0]}".`);
     return 1;
   }
-
-  if (existingPaths.length === 0) {
-    if (purge) {
-      const pRes = purgePluginDataFiles();
-      if (!pRes.ok) return 1;
-      console.log(
-        `Config not found: ${getGlobalOpencodeConfigPath()} (purged index and settings files).`,
-      );
-      return 0;
-    }
-    console.log(`Config not found: ${getGlobalOpencodeConfigPath()}`);
-    return 0;
-  }
-
-  if (purge) {
-    const pRes = purgePluginDataFiles();
-    if (!pRes.ok) return 1;
-    if (modifiedPaths.length === 0) {
-      console.log("Plugin was not present in global config (purged index and settings files).");
-    } else {
-      console.log(
-        `Removed ${PKG.name} from ${modifiedPaths.join(", ")} and purged index/settings files.`,
-      );
-    }
-    return 0;
-  }
-
-  if (modifiedPaths.length === 0) {
-    console.log("Plugin was not present in global config.");
-    return 0;
-  }
-  console.log(
-    `Removed ${PKG.name} from ${modifiedPaths[0]} (index and settings files kept on disk).`,
-  );
+  const res = purgePluginDataFiles();
+  if (!res.ok) return 1;
+  console.log("Purged plugin index and settings files.");
   return 0;
 }
 
@@ -444,10 +283,19 @@ export function runCli(argv: string[]): number {
     return 0;
   }
   if (cmd === "install") {
-    return cmdInstall(rest);
+    console.error(
+      `Plugin installation is managed by OpenCode:\n  opencode plugin add ${PKG.name}\n(For local development, add this directory path to "plugins" in opencode.jsonc.)`,
+    );
+    return 1;
   }
   if (cmd === "uninstall") {
-    return cmdUninstall(rest);
+    console.error(
+      `Plugin removal is managed by OpenCode:\n  opencode plugin remove ${PKG.name}\nTo delete local index/settings files afterwards, run:\n  opencode-history-fts purge`,
+    );
+    return 1;
+  }
+  if (cmd === "purge") {
+    return cmdPurge(rest);
   }
   if (cmd === "status") {
     if (rest.length > 0) {

@@ -42,16 +42,21 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "@opencode/plugin": ">=2.0.0"
+    "@opencode/plugin": ">=2.0.0",
+    "effect": "^4.0.0"
   },
   "peerDependenciesMeta": {
     "@opencode/plugin": {
+      "optional": false
+    },
+    "effect": {
       "optional": false
     }
   },
   "devDependencies": {
     "@opencode/plugin": "^2.6.6",
     "@types/bun": "latest",
+    "effect": "^4.1.0",
     "typescript": "^5.8.0"
   },
   "scripts": {

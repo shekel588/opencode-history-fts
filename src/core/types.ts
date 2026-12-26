@@ -1,32 +1,34 @@
 export type PartKind = "title" | "text" | "tool" | "reasoning" | "patch";
 export type RoleKind = "user" | "assistant" | "title";
 export type SearchScope = "all" | "project" | "session";
+export type SourceSchemaKind = "v2-parts" | "v2-inline" | "v1-legacy" | "missing";
+export type SearchMode = "trigram" | "substring" | "regex" | "multiterm" | "filetrace";
 
 export const RPC_PROTOCOL_VERSION = 1;
 
 export interface HistoryFtsSettings {
   /** Index assistant reasoning / thinking blocks (can add noise). */
-  includeReasoning: boolean;
+  readonly includeReasoning: boolean;
   /** Index tool calls, arguments, outputs, errors, and file paths. */
-  includeTools: boolean;
+  readonly includeTools: boolean;
   /** Default search scope: "all" (every session), "project" (current workspace), or "session" (active session). */
-  defaultScope: SearchScope;
+  readonly defaultScope: SearchScope;
   /** Search across all projects/directories when searchAllProjects is not specified (mirrors defaultScope === "all"). */
-  searchAllProjectsByDefault: boolean;
+  readonly searchAllProjectsByDefault: boolean;
   /** Default max hits returned per search. */
-  defaultLimit: number;
+  readonly defaultLimit: number;
   /** Maximum characters shown in each matched excerpt snippet. */
-  snippetChars: number;
+  readonly snippetChars: number;
   /** Maximum characters indexed per single message/tool part (prevents multi-MB dumps from bloating FTS). */
-  maxPartChars: number;
+  readonly maxPartChars: number;
   /** Incrementally sync new/updated messages from opencode.db before searching. */
-  autoSync: boolean;
+  readonly autoSync: boolean;
   /** Intercept built-in search shortcuts (<leader>f / ctrl+x f, super+f, <leader>l in TUI; mod+shift+f in Desktop). */
-  replaceNativeShortcut: boolean;
+  readonly replaceNativeShortcut: boolean;
   /** Show an optional search bar button in OpenCode Desktop's sidebar.header slot (off by default to avoid duplicating native UI). */
-  showSidebarSearch: boolean;
+  readonly showSidebarSearch: boolean;
   /** Allow LLM agent tool `history_settings` to mutate persistent settings (disabled by default to block prompt injection). */
-  allowAgentSettingsWrite: boolean;
+  readonly allowAgentSettingsWrite: boolean;
 }
 
 export const DEFAULT_SETTINGS: HistoryFtsSettings = {
@@ -45,14 +47,14 @@ export const DEFAULT_SETTINGS: HistoryFtsSettings = {
 
 export interface SearchParams {
   query?: string;
-  terms?: string[];
+  terms?: readonly string[];
   filePath?: string;
   scope?: SearchScope;
   searchAllProjects?: boolean;
-  projectIds?: string[] | null;
+  projectIds?: readonly string[] | null;
   sessionId?: string;
   role?: "user" | "assistant";
-  partTypes?: PartKind[];
+  partTypes?: readonly PartKind[];
   regex?: boolean;
   caseSensitive?: boolean;
   date?: string;
@@ -81,7 +83,7 @@ export interface SearchResponse {
   elapsedMs: number;
   syncMs: number;
   indexedDocs: number;
-  mode: "trigram" | "substring" | "regex" | "multiterm" | "filetrace";
+  mode: SearchMode;
   query: string;
 }
 
@@ -93,7 +95,7 @@ export interface IndexStats {
   indexDbPath: string;
   indexDbBytes: number;
   schemaVersion: number;
-  sourceSchema: "v2-parts" | "v2-inline" | "v1-legacy" | "missing";
+  sourceSchema: SourceSchemaKind;
   totalDocs: number;
   totalSessions: number;
   byPartType: Record<string, number>;
@@ -109,4 +111,26 @@ export interface IndexSyncResult {
   elapsedMs: number;
   totalDocs: number;
   skippedBusy?: boolean;
+}
+
+export interface SettingsChangedEvent {
+  readonly settings: HistoryFtsSettings;
+  readonly requiresRebuild: boolean;
+}
+
+export interface IndexUpdatedEvent {
+  readonly mode: "incremental" | "full";
+  readonly totalDocs: number;
+  readonly docsUpserted: number;
+  readonly docsDeleted: number;
+  readonly sessionsScanned: number;
+  readonly elapsedMs: number;
+  readonly lastSyncedAt: number;
+}
+
+export interface RebuildFinishedEvent {
+  readonly totalDocs: number;
+  readonly sessionsScanned: number;
+  readonly elapsedMs: number;
+  readonly lastSyncedAt: number;
 }

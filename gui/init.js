@@ -426,6 +426,46 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire();
   });
 
+  // Live RPC event sync from the server plugin (settingsChanged, indexUpdated, rebuildFinished).
+  if (typeof Server.OnEvent === "function") {
+    Server.OnEvent(`rpc.${RPC_ID}.`, { server: "*" }).Connect((ev) => {
+      if (!ev || !ev.type) return;
+      const evServer = ev.server || ev.serverId;
+      if (evServer && evServer !== state.serverKey) return;
+      const data = /** @type {any} */ (ev.data || {});
+      if (ev.type === `rpc.${RPC_ID}.settingsChanged` && data.settings) {
+        if (state.stats) {
+          state.stats.settings = data.settings;
+        }
+        const ds = data.settings.defaultScope;
+        const nextScope = ds === "project" || ds === "session" ? ds : "all";
+        if (!scopePinnedByUser && state.scope !== nextScope) {
+          state.scope = nextScope;
+          invalidateResults();
+        }
+        if (typeof data.settings.replaceNativeShortcut === "boolean") {
+          if (prefs) prefs.Set({ replaceNativeShortcut: data.settings.replaceNativeShortcut });
+          if (data.settings.replaceNativeShortcut !== registeredWithBind) {
+            registerSearchCommand(data.settings.replaceNativeShortcut);
+          }
+        }
+        changed.Fire();
+      } else if (
+        ev.type === `rpc.${RPC_ID}.indexUpdated` ||
+        ev.type === `rpc.${RPC_ID}.rebuildFinished`
+      ) {
+        if (state.stats) {
+          if (typeof data.totalDocs === "number") state.stats.totalDocs = data.totalDocs;
+          if (typeof data.lastSyncedAt === "number") state.stats.lastSyncedAt = data.lastSyncedAt;
+        }
+        changed.Fire();
+        if (!state.busy && !state.statsLoading) {
+          void loadStats();
+        }
+      }
+    });
+  }
+
   /** @param {Record<string, unknown>} patch */
   async function applySetting(patch) {
     if (state.busy) return;

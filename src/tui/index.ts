@@ -3,15 +3,10 @@ import { formatBytes, formatHitTag, formatTimestamp } from "../core/format.ts";
 import { effectiveDefaultScope, loadSettings } from "../core/settings.ts";
 import type {
   HistoryFtsSettings,
-  IndexStats,
-  IndexSyncResult,
   SearchHit,
-  SearchResponse,
   SearchScope,
 } from "../core/types.ts";
 import { HistoryFtsRpc } from "../rpc/contract.ts";
-
-type TuiContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
 
 function errText(err: unknown): string {
   const e = err as { data?: { message?: string }; message?: string } | null;
@@ -26,8 +21,7 @@ function clip(text: string, max: number): string {
 
 /**
  * Format directory compactly using its final path segment (e.g. `work`, `opencode-history-fts`)
- * so OpenCode's fixed-width TUI select modal keeps session titles and matched snippets readable
- * instead of filling the row with a 42-char Temp/Users prefix.
+ * so OpenCode's fixed-width TUI select modal keeps session titles and matched snippets readable.
  */
 function shortDirectory(dir: string): string {
   const trimmed = dir.trim().replace(/[\\/]+$/, "");
@@ -54,9 +48,30 @@ function nextScope(cur: SearchScope, hasSession: boolean): SearchScope {
 export default Plugin.define({
   id: "history-fts.tui",
 
-  async setup(context: TuiContext) {
+  async setup(context: Plugin.Context) {
     const rpc = () => context.client.rpc(HistoryFtsRpc);
     const at = () => ({ location: context.location });
+
+    const initialReplace = loadSettings(
+      context.options as Record<string, unknown> | undefined,
+    ).replaceNativeShortcut;
+    const fallbackState = { replaceNativeShortcut: initialReplace };
+    const [uiState, updateUiState] =
+      typeof context.storage?.memory === "function"
+        ? context.storage.memory("ui", { initial: { replaceNativeShortcut: initialReplace } })
+        : [
+            fallbackState,
+            (mutation: (draft: { replaceNativeShortcut: boolean }) => void) => {
+              mutation(fallbackState);
+            },
+          ];
+
+    const setReplaceShortcut = (value: boolean): void => {
+      if (uiState.replaceNativeShortcut === value) return;
+      void updateUiState((draft) => {
+        draft.replaceNativeShortcut = value;
+      });
+    };
 
     const activeSessionId = (): string | undefined => {
       const r = context.ui.router.current();
@@ -84,9 +99,9 @@ export default Plugin.define({
 
     async function getSettingsSafe(): Promise<HistoryFtsSettings | null> {
       try {
-        const res = (await rpc().getSettings({}, at())) as { settings: HistoryFtsSettings };
+        const res = await rpc().getSettings({}, at());
         if (typeof res.settings?.replaceNativeShortcut === "boolean") {
-          cachedReplaceShortcut = res.settings.replaceNativeShortcut;
+          setReplaceShortcut(res.settings.replaceNativeShortcut);
         }
         return res.settings;
       } catch (err) {
@@ -119,18 +134,23 @@ export default Plugin.define({
         query = entered.trim();
       }
 
-      let res: SearchResponse;
+      let res: Awaited<ReturnType<ReturnType<typeof rpc>["search"]>>;
       try {
-        const payload: Record<string, unknown> = {
-          query,
-          searchAllProjects: scope === "all",
-          limit: settings.defaultLimit,
-        };
-        if (scope === "session") {
-          if (curSid) payload.sessionId = curSid;
-          else payload.scope = "session";
-        }
-        res = (await rpc().search(payload as never, at())) as SearchResponse;
+        const sessionPart =
+          scope === "session"
+            ? curSid
+              ? { sessionId: curSid }
+              : { scope: "session" as const }
+            : {};
+        res = await rpc().search(
+          {
+            query,
+            searchAllProjects: scope === "all",
+            limit: settings.defaultLimit,
+            ...sessionPart,
+          },
+          at(),
+        );
       } catch (err) {
         await context.ui.dialog.alert({
           title: "Search Error",
@@ -237,7 +257,7 @@ export default Plugin.define({
     async function runSync(full: boolean): Promise<void> {
       toast(full ? "Rebuilding FTS5 index..." : "Syncing new messages...", "info");
       try {
-        const res = (await rpc().sync({ full }, at())) as IndexSyncResult;
+        const res = await rpc().sync({ full }, at());
         if (res.skippedBusy) {
           toast("Index sync skipped: another rebuild is currently in progress.", "warning");
           return;
@@ -252,9 +272,9 @@ export default Plugin.define({
     }
 
     async function openSettings(): Promise<void> {
-      let stats: IndexStats;
+      let stats: Awaited<ReturnType<ReturnType<typeof rpc>["stats"]>>;
       try {
-        stats = (await rpc().stats({}, at())) as IndexStats;
+        stats = await rpc().stats({}, at());
       } catch (err) {
         await context.ui.dialog.alert({
           title: "History Settings Unavailable",
@@ -265,7 +285,7 @@ export default Plugin.define({
 
       const s = stats.settings;
       if (typeof s?.replaceNativeShortcut === "boolean") {
-        cachedReplaceShortcut = s.replaceNativeShortcut;
+        setReplaceShortcut(s.replaceNativeShortcut);
       }
       const onOff = (b: boolean) => (b ? "ON" : "OFF");
       const partsSummary = Object.entries(stats.byPartType)
@@ -381,7 +401,7 @@ export default Plugin.define({
         return arr[(idx + 1) % arr.length];
       };
 
-      const patch: Partial<HistoryFtsSettings> = {};
+      const patch: Partial<{ -readonly [K in keyof HistoryFtsSettings]: HistoryFtsSettings[K] }> = {};
       if (choice === "cycle-scope") {
         const next = cycle(SCOPES, effectiveDefaultScope(s));
         patch.defaultScope = next;
@@ -398,13 +418,9 @@ export default Plugin.define({
         patch.maxPartChars = cycle([8192, 32768, 65536, 131072], s.maxPartChars);
 
       try {
-        const res = (await rpc().updateSettings({ patch, rebuildNow: true }, at())) as {
-          settings: HistoryFtsSettings;
-          requiresRebuild: boolean;
-          sync?: IndexSyncResult;
-        };
+        const res = await rpc().updateSettings({ patch, rebuildNow: true }, at());
         if (typeof res.settings?.replaceNativeShortcut === "boolean") {
-          cachedReplaceShortcut = res.settings.replaceNativeShortcut;
+          setReplaceShortcut(res.settings.replaceNativeShortcut);
         }
         if (res.requiresRebuild && res.sync) {
           toast(
@@ -420,19 +436,27 @@ export default Plugin.define({
       return openSettings();
     }
 
-    let cachedReplaceShortcut = loadSettings(
-      context.options as Record<string, unknown> | undefined,
-    ).replaceNativeShortcut;
     try {
-      const initial = (await rpc().getSettings({}, at())) as { settings?: HistoryFtsSettings };
-      if (initial?.settings && typeof initial.settings.replaceNativeShortcut === "boolean") {
-        cachedReplaceShortcut = initial.settings.replaceNativeShortcut;
+      const initial = await rpc().getSettings({}, at());
+      if (typeof initial?.settings?.replaceNativeShortcut === "boolean") {
+        setReplaceShortcut(initial.settings.replaceNativeShortcut);
       }
     } catch {
       // Server may not be ready yet; keep local settings default.
     }
 
-    // High-priority global layer intercepts native TUI `<leader>f` (ctrl+x f), `super+f`, `/find`, and `<leader>l`.
+    // Subscribe to live RPC events so changes from Desktop GUI or CLI-triggered RPCs update TUI bindings immediately.
+    const rpcClient = rpc();
+    const unsubSettings =
+      typeof rpcClient.events?.on === "function"
+        ? rpcClient.events.on("settingsChanged", (event) => {
+            if (typeof event?.data?.settings?.replaceNativeShortcut === "boolean") {
+              setReplaceShortcut(event.data.settings.replaceNativeShortcut);
+            }
+          })
+        : undefined;
+
+    // Reactive global keymap layer reads `uiState.replaceNativeShortcut` so shortcut toggles apply without restart.
     context.keymap.layer(() => ({
       mode: "global",
       priority: 1000,
@@ -440,9 +464,10 @@ export default Plugin.define({
         {
           id: "history-fts.find",
           title: "Find across sessions (FTS5)",
-          description: "Replaces native <leader>f (ctrl+x f) / /find with instant FTS5 search across all sessions",
+          description:
+            "Replaces native <leader>f (ctrl+x f) / /find with instant FTS5 search across all sessions",
           group: "Session",
-          bind: cachedReplaceShortcut ? "<leader>f,super+f" : false,
+          bind: uiState.replaceNativeShortcut ? "<leader>f,super+f" : false,
           palette: true,
           slash: { name: "find", aliases: ["history", "hsearch"], arguments: true },
           run: (input?: string) => void openSearch(input ?? ""),
@@ -452,7 +477,7 @@ export default Plugin.define({
           title: "Search all sessions (FTS5)",
           description: "Replaces native <leader>l (ctrl+x l) with instant full-text session search",
           group: "Session",
-          bind: cachedReplaceShortcut ? "<leader>l" : false,
+          bind: uiState.replaceNativeShortcut ? "<leader>l" : false,
           run: () => void openSearch(""),
         },
         {
@@ -466,5 +491,9 @@ export default Plugin.define({
         },
       ],
     }));
+
+    return () => {
+      unsubSettings?.();
+    };
   },
 });

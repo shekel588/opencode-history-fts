@@ -6,45 +6,50 @@ Finds **any substring** (mid-word, Cyrillic/Unicode, URLs, JSON keys, error code
 
 ## Surfaces Included
 
-- **Server (`@opencode/plugin`)**: `history_search` & `history_settings` agent tools + typed `history-fts` RPC contract.
-- **TUI (`@opencode/plugin/tui`)**: `/history [query]` interactive search dialog with 1-click session jumping, optional `<leader>l` shortcut interception, and `/history-settings` interactive settings & index maintenance menu.
+- **Server (`@opencode/plugin`)**: `history_search` & `history_settings` agent tools + typed `history-fts` RPC contract (Standard Schema via `effect`, shared across RPC and tools) with live RPC events (`settingsChanged`, `indexUpdated`, `rebuildFinished`).
+- **TUI (`@opencode/plugin/tui`)**: `/find` (`/history`) interactive search dialog with 1-click session jumping, reactive `<leader>f` / `super+f` / `<leader>l` shortcut interception updated live via RPC events, and `/history-settings` menu.
 - **Desktop GUI (Psychoscript `contract = "1.20"`)**:
   - **Native Quick Search Modal (`Ctrl+Shift+F`)**: `ctx.AddDialog` modal with `↑`/`↓`/`Enter`/`Esc` keyboard navigation, live debounced trigram search, scope/role/regex filters, and 1-click tab jump.
-  - **Sidebar Header Search Bar**: `sidebar.header` slot for instant mouse access (toggleable in Settings).
-  - **Settings › History Search (FTS5)**: switches, selectors, live FTS5 metrics, Sync Now & Rebuild Index.
+  - **Sidebar Header Search Bar**: `sidebar.header` slot (toggleable in Settings).
+  - **Settings › History Search (FTS5)**: switches, selectors, live FTS5 metrics, Sync Now & Rebuild Index, kept live via `Server.OnEvent("rpc.history-fts.")`.
   - **History Search Side Panel** & `/history`, `/history-settings` palette/slash commands.
-- **CLI (`opencode-history-fts`)**: `install`, `uninstall`, `status`, `reindex`, `search`, `config`.
+- **CLI (`opencode-history-fts`)**: autonomous `status`, `reindex`, `search`, `config`, and `purge` commands.
 
-## Install from Command Line
+## Install & Uninstall (managed by OpenCode)
 
 ```bash
-# Option A: via built-in CLI installer (from local checkout or global npm install)
-bun run ./bin/cli.ts install
-
-# Option B: via OpenCode CLI (once published to npm or git)
+# Install published package:
 opencode plugin add opencode-history-fts
-# or local path / git:
-opencode plugin add file:///D:/dev/opencode-history-fts
+
+# Uninstall plugin registration:
+opencode plugin remove opencode-history-fts
+
+# Optional: remove plugin-owned local index/settings files afterwards:
+opencode-history-fts purge
 ```
+
+For local development, add this directory path (or `file:///path/to/opencode-history-fts`) to `plugins` in `opencode.jsonc` — OpenCode handles registration, options (`ctx.options`), and hot reloads directly.
 
 ## CLI Usage
 
 ```bash
 opencode-history-fts status
-opencode-history-fts reindex
+opencode-history-fts reindex [--incremental]
 opencode-history-fts search "подстрока" --limit 20
 opencode-history-fts config includeReasoning=true defaultLimit=50
+opencode-history-fts purge
 ```
 
 ## Architecture & Limits
 
 - **Read-only source access**: `opencode.db` is never modified.
 - **Atomic sidecar FTS5 database**: `~/.local/share/opencode/history-fts.db` (`FTS5 tokenize='trigram'`, WAL mode, external-content triggers). Full rebuilds run off the main JS event loop in a dedicated Bun Worker into a staging file and swap atomically into place — the live index stays queryable throughout and is preserved on errors or missing source DBs.
-- **Incremental delta sync**: `PRAGMA data_version` O(1) idle fast-path plus per-session streaming 128-bit Wyhash content signatures (probabilistic hashes with negligible collision risk in practice) and full session reconciliation for deleted sessions, deleted/edited/emptied messages & parts, and renamed titles/directories. Source DB replacement is detected via file identity (`dev:ino:birthtimeMs`) and earliest session anchor.
+- **Incremental delta sync**: `PRAGMA data_version` O(1) idle fast-path plus per-session streaming 128-bit Wyhash content signatures (probabilistic hashes with negligible collision risk in practice; fingerprint includes a runtime `Bun.hash` probe) and full session reconciliation for deleted sessions, deleted/edited/emptied messages & parts, and renamed titles/directories. Source DB replacement is detected via file identity (`dev:ino:birthtimeMs`) and earliest session anchor.
 - **Part truncation bounds**: each indexed part is capped at `maxPartChars` (default `8192` UTF-16 chars). Inside tool parts, tool input is capped at `min(maxPartChars, 4096)`, tool output at `min(maxPartChars, 2048)` (or `maxPartChars` when `maxPartChars >= 32768`), and tool error text at `1024`.
-- **Shared settings & uninstall**: `~/.config/opencode/history-fts.json` is shared across Server, TUI, GUI, and CLI. Running `uninstall` removes the plugin entry from `opencode.json` / `opencode.jsonc` while preserving `history-fts.db` and `history-fts.json` on disk. Passing `uninstall --purge` removes only `history-fts.db` (`-wal`/`-shm`), `history-fts.json`, and plugin-generated `.staging-*` / `.corrupt-*` artifacts; unrelated files are left untouched.
+- **Shared settings & purge**: `~/.config/opencode/history-fts.json` is shared across Server, TUI, GUI, and autonomous CLI (with `ctx.options` defaults). Running `opencode-history-fts purge` coordinates via the build lock and removes only `history-fts.db` (`-wal`/`-shm`), `history-fts.json`, abandoned settings locks, and plugin-generated `.staging-*` / `.corrupt-*` artifacts; unrelated files are left untouched.
+- **SDK lifecycle & live sync**: Server and TUI plugins return SDK `Cleanup` callbacks from `setup()` (ref-counted shared store pool in Server), use `ctx.location.project` + `ctx.vcs.get()` for project scope detection, and broadcast `settingsChanged`, `indexUpdated`, and `rebuildFinished` RPC events to keep TUI and GUI synchronized without restarts.
 - **Runtime requirement**: Requires the **Bun** runtime (`bun:sqlite`, `Bun.hash`, `Bun.sleepSync`, and `Worker`).
-- **Upgrading from `<= 1.0.2`**: Close running `<= 1.0.2` OpenCode clients during upgrade so older open handles do not attempt incremental writes against the v1.0.3+ 4-column `session_sync` table. Version `1.0.4+` automatically rebuilds `1.0.2` and interrupted `1.0.3` indexes on next sync.
+- **Peer dependency**: `effect` (`^4.0.0`, supplied by the OpenCode host runtime).
 
 ## Development
 

@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -35,18 +34,4 @@ export function getSettingsPath(): string {
   const override = process.env.OPENCODE_HISTORY_FTS_CONFIG?.trim();
   if (override) return path.resolve(override);
   return path.join(getConfigDir(), "history-fts.json");
-}
-
-/** Locate global OpenCode config file (`opencode.jsonc` or `opencode.json`). */
-export function getGlobalOpencodeConfigPath(): string {
-  const dir = getConfigDir();
-  const jsonc = path.join(dir, "opencode.jsonc");
-  if (fs.existsSync(jsonc)) return jsonc;
-  return path.join(dir, "opencode.json");
-}
-
-/** Return both candidate global OpenCode config paths in precedence order (`opencode.jsonc`, `opencode.json`). */
-export function getAllGlobalOpencodeConfigPaths(): [string, string] {
-  const dir = getConfigDir();
-  return [path.join(dir, "opencode.jsonc"), path.join(dir, "opencode.json")];
 }

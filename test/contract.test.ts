@@ -3,7 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { formatBytes, formatHitTag, formatTimestamp } from "../src/core/format.ts";
-import type { SearchHit } from "../src/core/types.ts";
+import { DEFAULT_SETTINGS, type SearchHit } from "../src/core/types.ts";
+import { HistoryFtsRpc } from "../src/rpc/contract.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 
@@ -13,15 +14,18 @@ describe("Package & OpenCode 2.6+ manifest consistency", () => {
     version: string;
     exports: Record<string, string>;
     bin: Record<string, string>;
+    peerDependencies: Record<string, string>;
   };
 
-  test("all declared package exports and bin targets exist on disk", () => {
+  test("all declared package exports, bin targets, and peer dependencies are consistent", () => {
     for (const [, target] of Object.entries(pkg.exports)) {
       expect(fs.existsSync(path.join(ROOT, target))).toBe(true);
     }
     for (const [, target] of Object.entries(pkg.bin)) {
       expect(fs.existsSync(path.join(ROOT, target))).toBe(true);
     }
+    expect(pkg.peerDependencies["@opencode/plugin"]).toBeDefined();
+    expect(pkg.peerDependencies.effect).toBeDefined();
   });
 
   test("gui/plugin.toml matches package.json version and valid Psychoscript contract", () => {
@@ -35,6 +39,26 @@ describe("Package & OpenCode 2.6+ manifest consistency", () => {
     expect(idMatch?.[1]).toBe("history-fts");
     expect(contractMatch?.[1]).toMatch(/^1\.\d+$/);
     expect(fs.existsSync(path.join(ROOT, "gui", entryMatch?.[1] ?? "init.js"))).toBe(true);
+  });
+
+  test("HistoryFtsRpc exposes Standard Schema validation and live lifecycle events", async () => {
+    expect(Object.keys(HistoryFtsRpc.events).sort()).toEqual([
+      "indexUpdated",
+      "rebuildFinished",
+      "settingsChanged",
+    ]);
+
+    const searchValidator = HistoryFtsRpc.methods.search.input["~standard"].validate;
+    expect((await searchValidator({ query: "hello", limit: 25 })).issues).toBeUndefined();
+    expect((await searchValidator({ limit: 999 })).issues?.length).toBeGreaterThan(0);
+
+    const updateValidator = HistoryFtsRpc.methods.updateSettings.input["~standard"].validate;
+    expect((await updateValidator({ patch: { defaultLimit: 50 }, rebuildNow: true })).issues).toBeUndefined();
+    expect((await updateValidator({ patch: { defaultLimit: 2 } })).issues?.length).toBeGreaterThan(0);
+
+    const evValidator = HistoryFtsRpc.events.settingsChanged.schema["~standard"].validate;
+    expect((await evValidator({ settings: DEFAULT_SETTINGS, requiresRebuild: false })).issues).toBeUndefined();
+    expect((await evValidator({ settings: {}, requiresRebuild: false })).issues?.length).toBeGreaterThan(0);
   });
 
   test("gui/init.js format helpers stay in parity with src/core/format.ts", () => {

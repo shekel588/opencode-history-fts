@@ -666,9 +666,8 @@ describe("HistoryFtsStore & searchHistory", () => {
     }
   });
 
-  test("v1.0.4 P0/P1: ReDoS guard, non-quantifier brace regex, >500-session multi-term chunking, and Windows UNC rejection", async () => {
+  test("v1.0.4 P0/P1: ReDoS guard, non-quantifier brace regex, and >500-session multi-term chunking", async () => {
     const { extractGuaranteedLiteral, validateSafeRegex } = await import("../src/core/search.ts");
-    const { isCustomLocalMatch, parseSafeLocalFileUrl } = await import("../bin/cli.ts");
 
     // 1. ReDoS patterns & overlong regexes are rejected immediately
     expect(() => validateSafeRegex("(a+)+$", "i")).toThrow(/backtracking|nested/i);
@@ -703,15 +702,9 @@ describe("HistoryFtsStore & searchHistory", () => {
     const multi = searchHistory(store, { terms: ["ChunkAlphaToken", "ChunkBetaToken"], limit: 25 });
     expect(multi.totalMatched).toBe(620);
     expect(multi.hits.length).toBe(25);
-
-    // 4. Windows UNC / remote host `file:` URLs are strictly rejected without filesystem/SMB access
-    expect(parseSafeLocalFileUrl("file://attacker.example.com/share/plugin")).toBeNull();
-    expect(parseSafeLocalFileUrl("https://attacker.example.com/plugin")).toBeNull();
-    expect(isCustomLocalMatch("file://attacker.example.com/share/plugin")).toBe(false);
-    expect(parseSafeLocalFileUrl("file:///D:/local/path")).not.toBeNull();
   });
 
-  test("v1.0.4 P0/P2: agent tool scope ceiling, untrusted framing, allowAgentSettingsWrite policy, backup rotation, and uninstall --purge", async () => {
+  test("v1.0.4 P0/P2: agent tool scope ceiling, untrusted framing, allowAgentSettingsWrite policy, and purge", async () => {
     store.rebuild();
     const { closeAllSharedStores, default: serverPlugin } = await import("../src/server/index.ts");
 
@@ -779,36 +772,19 @@ describe("HistoryFtsStore & searchHistory", () => {
       closeAllSharedStores();
     }
 
-    // 4. CLI backup rotation caps `.bak-before-history-fts-*` at <= 5 files, and `uninstall --purge` deletes index & settings
+    // 4. `opencode-history-fts purge` removes index & settings cleanly via build lock
     store.close();
-    const cfgDir = path.join(tmpDir, "cfg", "opencode");
-    fs.mkdirSync(cfgDir, { recursive: true });
-    const cfgFile = path.join(cfgDir, "opencode.json");
-    fs.writeFileSync(cfgFile, JSON.stringify({ model: "demo", plugins: ["keep"] }, null, 2));
     const cliPath = path.resolve(import.meta.dir, "..", "bin", "cli.ts");
     const cliEnv = {
       ...process.env,
-      XDG_CONFIG_HOME: path.dirname(cfgDir),
       XDG_DATA_HOME: path.join(tmpDir, "data"),
       OPENCODE_DB_PATH: sourceDbPath,
       OPENCODE_HISTORY_FTS_DB: indexDbPath,
       OPENCODE_HISTORY_FTS_CONFIG: settingsPath,
     };
-
-    for (let i = 0; i < 7; i++) {
-      const r = Bun.spawnSync(
-        [process.execPath, cliPath, "install", "--no-index", "--spec", `opencode-history-fts@1.0.${i}`],
-        { cwd: tmpDir, env: cliEnv, stdout: "pipe", stderr: "pipe", windowsHide: true },
-      );
-      expect(r.exitCode).toBe(0);
-      await Bun.sleep(5);
-    }
-    const backups = fs.readdirSync(cfgDir).filter((n) => n.includes(".bak-before-history-fts-"));
-    expect(backups.length).toBeLessThanOrEqual(5);
-
     expect(fs.existsSync(indexDbPath)).toBe(true);
     expect(fs.existsSync(settingsPath)).toBe(true);
-    const purged = Bun.spawnSync([process.execPath, cliPath, "uninstall", "--purge"], {
+    const purged = Bun.spawnSync([process.execPath, cliPath, "purge"], {
       cwd: tmpDir,
       env: cliEnv,
       stdout: "pipe",
@@ -818,10 +794,9 @@ describe("HistoryFtsStore & searchHistory", () => {
     expect(purged.exitCode).toBe(0);
     expect(fs.existsSync(indexDbPath)).toBe(false);
     expect(fs.existsSync(settingsPath)).toBe(false);
-    expect(JSON.parse(fs.readFileSync(cfgFile, "utf8")).plugins).toEqual(["keep"]);
   });
 
-  test("v1.0.5 P1/P2: bad staging files and simulated source-read corruption never quarantine a healthy index, recovered handle closes cleanly, and dual JSON+JSONC preserves options", async () => {
+  test("v1.0.5 P1/P2: bad staging files and simulated source-read corruption never quarantine a healthy index, and recovered handle closes cleanly", async () => {
     const { publishStagingViaWal } = await import("../src/core/staging.ts");
 
     store.updateSettings({ autoSync: false });
@@ -870,48 +845,6 @@ describe("HistoryFtsStore & searchHistory", () => {
       stillOpen = false;
     }
     expect(stillOpen).toBe(false);
-
-    // 3. Dual opencode.json (with plugin options) + opencode.jsonc (no plugin options) migrates options into jsonc
-    const cfgDir = path.join(tmpDir, "dual-cfg", "opencode");
-    fs.mkdirSync(cfgDir, { recursive: true });
-    const jsonPath = path.join(cfgDir, "opencode.json");
-    const jsoncPath = path.join(cfgDir, "opencode.jsonc");
-    fs.writeFileSync(
-      jsonPath,
-      JSON.stringify({
-        plugins: ["keep-json", { package: "opencode-history-fts@1.0.3", options: { defaultLimit: 47, includeTools: false } }],
-      }),
-    );
-    fs.writeFileSync(jsoncPath, '// keep header\n{"model":"fixture/demo"}\n');
-    const cliPath = path.resolve(import.meta.dir, "..", "bin", "cli.ts");
-    const dualRes = Bun.spawnSync(
-      [process.execPath, cliPath, "install", "--no-index", "--spec", "opencode-history-fts@1.0.5"],
-      {
-        cwd: tmpDir,
-        env: {
-          ...process.env,
-          XDG_CONFIG_HOME: path.dirname(cfgDir),
-          XDG_DATA_HOME: path.join(tmpDir, "data"),
-          OPENCODE_DB_PATH: sourceDbPath,
-          OPENCODE_HISTORY_FTS_DB: indexDbPath,
-          OPENCODE_HISTORY_FTS_CONFIG: settingsPath,
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-        windowsHide: true,
-      },
-    );
-    expect(dualRes.exitCode).toBe(0);
-    const afterJson = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as { plugins: unknown[] };
-    const afterJsonc = Bun.JSONC.parse(fs.readFileSync(jsoncPath, "utf8")) as {
-      model: string;
-      plugins: Array<{ package?: string; options?: { defaultLimit?: number; includeTools?: boolean } }>;
-    };
-    expect(afterJson.plugins).toEqual(["keep-json"]);
-    expect(afterJsonc.model).toBe("fixture/demo");
-    expect(afterJsonc.plugins).toEqual([
-      { package: "opencode-history-fts@1.0.5", options: { defaultLimit: 47, includeTools: false } },
-    ]);
   });
 
   test("settings: cache follows external replacements, ignores transient read errors, and keys on option values", async () => {
@@ -961,7 +894,7 @@ describe("HistoryFtsStore & searchHistory", () => {
     const opts: Record<string, unknown> = { defaultLimit: 39 };
     const isolated = path.join(tmpDir, "isolated-settings.json");
     const first = loadSettings(opts, isolated);
-    first.defaultLimit = 8;
+    (first as { defaultLimit: number }).defaultLimit = 8;
     expect(loadSettings(opts, isolated).defaultLimit).toBe(39);
     opts.defaultLimit = 64;
     expect(loadSettings(opts, isolated).defaultLimit).toBe(64);
@@ -1239,5 +1172,35 @@ describe("HistoryFtsStore & searchHistory", () => {
     }
     expect(fs.existsSync(manual)).toBe(true);
     expect(fs.existsSync(generated)).toBe(false);
+  });
+
+  test("batched multi-term search combines FTS terms and short terms with case sensitivity and duplicate terms", () => {
+    srcDb.run("INSERT INTO session_v2 VALUES ('ses_mt_short', 'proj_a', 'Multi Short', 'D:\\mt', 1000, 9999999)");
+    srcDb.run("INSERT INTO session_message VALUES ('m_mt1', 'ses_mt_short', 'user', 1, 9999991, 9999991, ?)", [
+      JSON.stringify({ text: "LongBatchToken here" }),
+    ]);
+    srcDb.run("INSERT INTO session_message VALUES ('m_mt2', 'ses_mt_short', 'assistant', 2, 9999992, 9999992, ?)", [
+      JSON.stringify({ content: [{ type: "text", text: "contains qZ and xy" }] }),
+    ]);
+    srcDb.run("INSERT INTO session_v2 VALUES ('ses_mt_miss', 'proj_a', 'Multi Miss', 'D:\\mt', 1000, 9999998)");
+    srcDb.run("INSERT INTO session_message VALUES ('m_mt3', 'ses_mt_miss', 'user', 1, 9999990, 9999990, ?)", [
+      JSON.stringify({ text: "LongBatchToken qz only lowercase" }),
+    ]);
+    store.rebuild();
+
+    const ci = searchHistory(store, { terms: ["LongBatchToken", "qZ", "xy"], caseSensitive: false });
+    expect(ci.totalMatched).toBe(1);
+    expect(ci.hits[0].sessionId).toBe("ses_mt_short");
+    expect(ci.hits[0].snippet).toContain("[LongBatchToken]");
+    expect(ci.hits[0].snippet).toContain("[qZ]");
+    expect(ci.hits[0].snippet).toContain("[xy]");
+
+    const cs = searchHistory(store, { terms: ["LongBatchToken", "qZ", "LongBatchToken"], caseSensitive: true });
+    expect(cs.totalMatched).toBe(1);
+    expect(cs.hits[0].sessionId).toBe("ses_mt_short");
+    expect(cs.hits[0].snippet).toContain("qZ");
+
+    const miss = searchHistory(store, { terms: ["LongBatchToken", "QZ"], caseSensitive: true });
+    expect(miss.totalMatched).toBe(0);
   });
 });
