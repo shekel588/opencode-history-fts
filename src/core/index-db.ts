@@ -17,18 +17,25 @@ import {
   computeSourceIdentity,
   computeV1Signature,
   detectSourceSchemaFromDb,
+  DOCS_UPSERT_IF_CHANGED_SQL,
+  getMeta,
   hasCurrentSessionSyncSchema,
   INDEX_FORMAT_VERSION,
   INDEX_SCHEMA_VERSION,
   isCorruptSqliteError,
+  isManagedStagingFileName,
+  loadAllV2Sessions,
   publishStagingViaWal,
   quarantineCorruptDbFiles,
   SESSION_SYNC_UPSERT_SQL,
   sessionMetaSig,
+  setMeta,
   settingsFingerprint,
   TABLES_DDL,
   TRIGGERS_DDL,
+  verifyStagingDbReadable,
   type SourceSchema,
+  type StagingExpectation,
 } from "./staging.ts";
 import {
   RPC_PROTOCOL_VERSION,
@@ -110,6 +117,9 @@ export class HistoryFtsStore {
   private inFlightRebuildFp: string | null = null;
   private lockToken: string | null = null;
   private recoveringCorrupt = false;
+  private pendingCorruptRecovery = false;
+  /** Document count the staging file being published must contain (set around `tryAtomicRename`). */
+  private publishExpectation: StagingExpectation | null = null;
   private cleanedOrphans = false;
 
   constructor(options: EngineOptions = {}) {
@@ -136,14 +146,15 @@ export class HistoryFtsStore {
     try {
       const dir = path.dirname(this.indexDbPath);
       if (!fs.existsSync(dir)) return;
-      const prefix = `${path.basename(this.indexDbPath)}.staging-`;
+      const base = path.basename(this.indexDbPath);
+      const prefix = `${base}.staging-`;
       for (const entry of fs.readdirSync(dir)) {
-        if (!entry.startsWith(prefix)) continue;
-        const m = entry.slice(prefix.length).match(/^(\d+)-(\d+)-/);
+        if (!isManagedStagingFileName(base, entry)) continue;
+        const m = entry.slice(prefix.length).match(/^(\d+)-(\d{13})-/);
         if (!m) continue;
         const ownerPid = Number(m[1]);
         const createdAt = Number(m[2]);
-        const dead = !isPidAlive(ownerPid);
+        const dead = ownerPid !== process.pid && !isPidAlive(ownerPid);
         const expiredOther = ownerPid !== process.pid && Date.now() - createdAt > this.lockTtlMs;
         if (dead || expiredOther) {
           try {
@@ -193,12 +204,15 @@ export class HistoryFtsStore {
       quarantineCorruptDbFiles(this.indexDbPath);
       const fresh = this.openAndVerifyIndexDbFile();
       this.indexDb = fresh;
-      if (allowSyncRebuild && !this.recoveringCorrupt && !this.lockToken) {
+      if (!allowSyncRebuild) {
+        this.pendingCorruptRecovery = true;
+      } else if (!this.recoveringCorrupt && !this.lockToken) {
         this.recoveringCorrupt = true;
         try {
           const src = this.openSourceDb();
           if (src && this.detectSourceSchema(src) !== "missing") {
             this.rebuild();
+            this.pendingCorruptRecovery = false;
           }
         } catch {
           // If busy or source unavailable, keep initialized empty DB so next sync rebuilds cleanly.
@@ -211,6 +225,67 @@ export class HistoryFtsStore {
       }
       return this.indexDb;
     }
+  }
+
+  /**
+   * True when the live index was never fully built (fresh file after quarantine, interrupted first
+   * build, or a new install). Persisted on disk via `meta.last_synced_at`, so it survives restarts.
+   */
+  private needsInitialBuild(idx: Database): boolean {
+    try {
+      return Number(getMeta(idx, "last_synced_at") ?? "0") <= 0;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Ensure the live index is usable without blocking the main thread on recovery.
+   * If the index was quarantined or never built and the source is available, an off-thread Worker
+   * rebuild is started or awaited. Failures (including another process holding the build lock) are
+   * propagated to every waiting caller as explicit errors instead of serving an empty index.
+   */
+  async ensureIndexReadyAsync(): Promise<Database> {
+    const idx = this.openIndexDb({ allowSyncRebuild: false });
+    if (!this.pendingCorruptRecovery && !this.needsInitialBuild(idx)) return idx;
+    const src = this.openSourceDb();
+    const schema = this.detectSourceSchema(src);
+    if (!src || schema === "missing") {
+      // Nothing to build from: serve the (possibly empty) index; it is rebuilt once the source returns.
+      this.pendingCorruptRecovery = false;
+      return idx;
+    }
+    try {
+      if (this.inFlightRebuild) {
+        await this.inFlightRebuild;
+      } else {
+        await this.rebuildAsync();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/busy|already in progress/i.test(msg)) {
+        const busy = new Error(
+          "History index is being rebuilt by another process; results are not available yet. Retry shortly.",
+        ) as Error & { code?: string };
+        busy.code = "INDEX_REBUILD_BUSY";
+        throw busy;
+      }
+      throw err;
+    }
+    return this.openIndexDb({ allowSyncRebuild: false });
+  }
+
+  /** Synchronous counterpart of `ensureIndexReadyAsync` for the CLI (may block while rebuilding). */
+  ensureIndexReady(): Database {
+    const idx = this.openIndexDb();
+    if (!this.pendingCorruptRecovery && !this.needsInitialBuild(idx)) return idx;
+    const src = this.openSourceDb();
+    if (!src || this.detectSourceSchema(src) === "missing") {
+      this.pendingCorruptRecovery = false;
+      return idx;
+    }
+    this.rebuild();
+    return this.openIndexDb();
   }
 
   /**
@@ -301,18 +376,6 @@ export class HistoryFtsStore {
 
   detectSourceSchema(src: Database | null = this.openSourceDb()): SourceSchema {
     return detectSourceSchemaFromDb(src);
-  }
-
-  private getMeta(db: Database, key: string): string | null {
-    const row = db.query("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | null;
-    return row ? row.value : null;
-  }
-
-  private setMeta(db: Database, key: string, value: string): void {
-    db.run(
-      "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      [key, value],
-    );
   }
 
   private lockPath(): string {
@@ -478,6 +541,7 @@ export class HistoryFtsStore {
    * `publishStagingViaWal` updates the intact live WAL database off-thread in the Worker.
    */
   private tryAtomicRename(stagingDbPath: string): boolean {
+    verifyStagingDbReadable(stagingDbPath, this.publishExpectation ?? undefined);
     const walPath = `${this.indexDbPath}-wal`;
     const walBytes = fileSize(walPath);
 
@@ -542,9 +606,14 @@ export class HistoryFtsStore {
   /**
    * Publish a fully-built staging DB onto `indexDbPath` atomically (synchronous path for CLI/tests).
    */
-  private publishStaging(stagingDbPath: string): void {
-    if (this.tryAtomicRename(stagingDbPath)) return;
-    publishStagingViaWal(stagingDbPath, this.indexDbPath);
+  private publishStaging(stagingDbPath: string, expected: StagingExpectation): void {
+    this.publishExpectation = expected;
+    try {
+      if (this.tryAtomicRename(stagingDbPath)) return;
+    } finally {
+      this.publishExpectation = null;
+    }
+    publishStagingViaWal(stagingDbPath, this.indexDbPath, expected);
   }
 
   private assertSourceReadyForRebuild(): void {
@@ -572,8 +641,9 @@ export class HistoryFtsStore {
         stagingDbPath: staging,
         settings: this.getSettings(),
       });
-      this.publishStaging(staging);
+      this.publishStaging(staging, { totalDocs: res.totalDocs });
       this.lastSyncedDataVersion = null;
+      this.pendingCorruptRecovery = false;
       res.elapsedMs = Math.round(performance.now() - t0);
       return res;
     } catch (err) {
@@ -689,14 +759,24 @@ export class HistoryFtsStore {
 
         // Fast path (< 1 ms): OS atomic rename. If another reader holds the file on Windows,
         // offload the WAL snapshot swap to the SAME worker thread so the main event loop never stalls!
-        if (!this.tryAtomicRename(staging)) {
+        const expected: StagingExpectation = { totalDocs: result.totalDocs };
+        this.publishExpectation = expected;
+        let renamed: boolean;
+        try {
+          renamed = this.tryAtomicRename(staging);
+        } finally {
+          this.publishExpectation = null;
+        }
+        if (!renamed) {
           await callWorker({
             action: "publish-wal",
             stagingDbPath: staging,
             indexDbPath: this.indexDbPath,
+            expected,
           });
         }
         this.lastSyncedDataVersion = null;
+        this.pendingCorruptRecovery = false;
         result.elapsedMs = Math.round(performance.now() - t0);
         return result;
       } catch (err) {
@@ -736,11 +816,11 @@ export class HistoryFtsStore {
     settings: HistoryFtsSettings,
     schema: SourceSchema,
   ): boolean {
-    const storedFp = this.getMeta(idx, "fingerprint");
-    const storedSchemaVer = this.getMeta(idx, "schema_version");
-    const storedSchema = this.getMeta(idx, "source_schema");
-    const storedIdentity = this.getMeta(idx, "source_identity");
-    const lastSyncedAt = Number(this.getMeta(idx, "last_synced_at") ?? "0");
+    const storedFp = getMeta(idx, "fingerprint");
+    const storedSchemaVer = getMeta(idx, "schema_version");
+    const storedSchema = getMeta(idx, "source_schema");
+    const storedIdentity = getMeta(idx, "source_identity");
+    const lastSyncedAt = Number(getMeta(idx, "last_synced_at") ?? "0");
     const currentIdentity = computeSourceIdentity(src, this.sourceDbPath, schema);
     const hasSyncSchema = hasCurrentSessionSyncSchema(idx);
 
@@ -756,6 +836,7 @@ export class HistoryFtsStore {
 
   /** Non-blocking incremental sync (offloads full rebuild & corrupt recovery to Worker). */
   async syncIncrementalAsync(): Promise<IndexSyncResult> {
+    const t0 = performance.now();
     // Pass allowSyncRebuild: false so a corrupt index is quarantined in <1ms and rebuilt
     // asynchronously in the Worker instead of blocking the main thread for seconds!
     const idx = this.openIndexDb({ allowSyncRebuild: false });
@@ -782,7 +863,30 @@ export class HistoryFtsStore {
       return this.syncV1Async(src, idx, settings);
     }
 
-    return this.syncIncremental();
+    if (!this.acquireLock()) {
+      const totalDocs = (idx.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
+      return {
+        mode: "incremental",
+        sessionsScanned: 0,
+        docsUpserted: 0,
+        docsDeleted: 0,
+        elapsedMs: Math.round(performance.now() - t0),
+        totalDocs,
+        skippedBusy: true,
+      };
+    }
+    try {
+      return this.syncIncrementalUnlocked(src, idx, settings, schema, t0);
+    } catch (err) {
+      if (!isCorruptSqliteError(err) || !this.isIndexFileCorrupt()) throw err;
+      this.releaseLock();
+      this.closeIndexDb();
+      quarantineCorruptDbFiles(this.indexDbPath);
+      this.pendingCorruptRecovery = true;
+    } finally {
+      this.releaseLock();
+    }
+    return this.rebuildAsync();
   }
 
   private async syncV1Async(
@@ -808,7 +912,7 @@ export class HistoryFtsStore {
     if (dvBefore !== null && this.lastSyncedDataVersion !== null && dvBefore === this.lastSyncedDataVersion) {
       return true;
     }
-    const storedSig = this.getMeta(idx, "v1_sig");
+    const storedSig = getMeta(idx, "v1_sig");
     if (!storedSig) return false;
     const currentSig = computeV1Signature(src);
     if (currentSig === storedSig) {
@@ -822,9 +926,9 @@ export class HistoryFtsStore {
   }
 
   /**
-   * Incremental delta sync — achieves 100% parity with full rebuild across inserts,
-   * edits (with or without session timestamp touch, including identical timestamps and emptying text),
-   * renames, part-kind changes, and deletions of sessions/messages/parts.
+   * Incremental delta sync using probabilistic 128-bit-style Wyhash content signatures
+   * (`count` + 64-bit sum + 64-bit xor) across inserts, edits (with or without timestamp touch,
+   * including identical timestamps and emptying text), renames, part-kind changes, and deletions.
    */
   syncIncremental(): IndexSyncResult {
     const t0 = performance.now();
@@ -889,31 +993,6 @@ export class HistoryFtsStore {
     } finally {
       this.releaseLock();
     }
-  }
-
-  private loadAllV2Sessions(src: Database): Map<string, SessionMeta> {
-    const rows = src
-      .query("SELECT id, project_id, title, directory, time_created, time_updated FROM session_v2")
-      .all() as Array<{
-      id: string;
-      project_id: string | null;
-      title: string | null;
-      directory: string | null;
-      time_created: number | null;
-      time_updated: number | null;
-    }>;
-    const map = new Map<string, SessionMeta>();
-    for (const r of rows) {
-      map.set(r.id, {
-        id: r.id,
-        projectId: r.project_id ?? "global",
-        title: r.title ?? "",
-        directory: r.directory ?? "",
-        timeCreated: r.time_created ?? 0,
-        timeUpdated: r.time_updated ?? r.time_created ?? 0,
-      });
-    }
-    return map;
   }
 
   private extractAllDocsForSession(
@@ -1026,20 +1105,31 @@ export class HistoryFtsStore {
       }
     };
 
+    let lastLockTouch = Date.now();
+    const maybeTouchLock = () => {
+      const now = Date.now();
+      if (now - lastLockTouch >= 30_000) {
+        this.touchLock();
+        lastLockTouch = now;
+      }
+    };
+
     try {
-      const sessions = this.loadAllV2Sessions(src);
+      const sessions = loadAllV2Sessions(src);
       const curSessionCount = sessions.size;
       let curMaxSessionUpdated = 0;
       for (const s of sessions.values()) {
         if (s.timeUpdated > curMaxSessionUpdated) curMaxSessionUpdated = s.timeUpdated;
       }
 
-      // Stream exact 128-bit Wyhash content signatures per session (no GROUP BY sort, zero blind spots).
+      // Stream fast probabilistic Wyhash content signatures per session (no GROUP BY sort).
       const msgSigs = collectV2TableSignatures(src, "session_message");
+      maybeTouchLock();
       const partSigs =
         schema === "v2-parts"
           ? collectV2TableSignatures(src, "session_part")
           : new Map<string, string>();
+      maybeTouchLock();
 
       // Load previous per-session sync signatures from `session_sync`.
       const prevSyncRows = idx
@@ -1100,6 +1190,7 @@ export class HistoryFtsStore {
       const dirtyExtracted = new Map<string, { meta: SessionMeta; docs: ExtractedDoc[] }>();
       const allDirtyFreshKeys = new Set<string>();
       for (const sid of dirtySessionIds) {
+        maybeTouchLock();
         const meta = sessions.get(sid);
         if (!meta) continue;
         const freshDocs = this.extractAllDocsForSession(src, meta, settings, schema);
@@ -1112,33 +1203,7 @@ export class HistoryFtsStore {
       endSrcTx();
       const dvAfter = this.readDataVersion(src);
 
-      const upsertStmt = idx.prepare(`
-        INSERT INTO docs(
-          doc_key, session_id, project_id, directory, session_title,
-          message_id, role, part_type, tool_name, ts, content
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(doc_key) DO UPDATE SET
-          session_id = excluded.session_id,
-          project_id = excluded.project_id,
-          directory = excluded.directory,
-          session_title = excluded.session_title,
-          message_id = excluded.message_id,
-          role = excluded.role,
-          part_type = excluded.part_type,
-          tool_name = excluded.tool_name,
-          ts = excluded.ts,
-          content = excluded.content
-        WHERE docs.session_id != excluded.session_id
-           OR docs.project_id != excluded.project_id
-           OR docs.directory != excluded.directory
-           OR docs.session_title != excluded.session_title
-           OR docs.message_id != excluded.message_id
-           OR docs.role != excluded.role
-           OR docs.part_type != excluded.part_type
-           OR docs.tool_name != excluded.tool_name
-           OR docs.ts != excluded.ts
-           OR docs.content != excluded.content
-      `);
+      const upsertStmt = idx.prepare(DOCS_UPSERT_IF_CHANGED_SQL);
       const deleteSessionStmt = idx.prepare("DELETE FROM docs WHERE session_id = ?");
       const deleteSessionSyncStmt = idx.prepare("DELETE FROM session_sync WHERE session_id = ?");
       const upsertSessionSyncStmt = idx.prepare(SESSION_SYNC_UPSERT_SQL);
@@ -1184,6 +1249,7 @@ export class HistoryFtsStore {
 
         // 3. Upsert all fresh docs (including updating `session_id` on moved docs) and update `session_sync`.
         for (const [sid, { meta, docs: freshDocs }] of dirtyExtracted) {
+          maybeTouchLock();
           for (const d of freshDocs) {
             docsUpserted += upsertStmt.run(
               d.docKey,
@@ -1207,9 +1273,9 @@ export class HistoryFtsStore {
           );
         }
 
-        this.setMeta(idx, "last_session_updated", String(curMaxSessionUpdated));
-        this.setMeta(idx, "last_session_count", String(curSessionCount));
-        this.setMeta(idx, "last_synced_at", String(Date.now()));
+        setMeta(idx, "last_session_updated", String(curMaxSessionUpdated));
+        setMeta(idx, "last_session_count", String(curSessionCount));
+        setMeta(idx, "last_synced_at", String(Date.now()));
         idx.exec("COMMIT;");
       } catch (err) {
         try {
@@ -1244,8 +1310,7 @@ export class HistoryFtsStore {
     }
   }
 
-  getStats(): IndexStats {
-    const idx = this.openIndexDb();
+  private collectStats(idx: Database): IndexStats {
     const src = this.openSourceDb();
     const schema = this.detectSourceSchema(src);
     const settings = this.getSettings();
@@ -1259,7 +1324,7 @@ export class HistoryFtsStore {
     const byPartType: Record<string, number> = {};
     for (const row of grouped) byPartType[row.part_type] = row.c;
 
-    const storedVer = Number(this.getMeta(idx, "schema_version"));
+    const storedVer = Number(getMeta(idx, "schema_version"));
     const schemaVersion =
       Number.isFinite(storedVer) && storedVer > 0 ? storedVer : INDEX_SCHEMA_VERSION;
 
@@ -1275,8 +1340,17 @@ export class HistoryFtsStore {
       totalDocs,
       totalSessions,
       byPartType,
-      lastSyncedAt: Number(this.getMeta(idx, "last_synced_at") ?? "0"),
+      lastSyncedAt: Number(getMeta(idx, "last_synced_at") ?? "0"),
       settings,
     };
+  }
+
+  getStats(): IndexStats {
+    return this.collectStats(this.openIndexDb());
+  }
+
+  async getStatsAsync(): Promise<IndexStats> {
+    const idx = await this.ensureIndexReadyAsync();
+    return this.collectStats(idx);
   }
 }

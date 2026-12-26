@@ -3,13 +3,17 @@ import path from "node:path";
 import { Plugin } from "@opencode/plugin";
 import { formatSearchMarkdown, formatStatsText } from "../core/format.ts";
 import { HistoryFtsStore } from "../core/index-db.ts";
-import { getIndexDbPath, getSourceDbPath } from "../core/paths.ts";
+import { getIndexDbPath, getSettingsPath, getSourceDbPath } from "../core/paths.ts";
 import { searchHistoryAsync } from "../core/search.ts";
+import { effectiveDefaultScope } from "../core/settings.ts";
 import type { HistoryFtsSettings, PartKind, SearchParams, SearchScope } from "../core/types.ts";
 import { HistoryFtsRpc, RPC_ID } from "../rpc/contract.ts";
 
 /** Process-wide store pool keyed by canonical `indexDbPath` so multi-project setups reuse one handle safely. */
-const storePool = new Map<string, { store: HistoryFtsStore; normSource: string }>();
+const storePool = new Map<
+  string,
+  { store: HistoryFtsStore; normSource: string; normSettings: string }
+>();
 const warmedKeys = new Set<string>();
 const warmTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -34,6 +38,7 @@ function getSharedStore(pluginOptions?: Record<string, unknown>): HistoryFtsStor
 
   const indexKey = normDbPath(indexDbPath);
   const normSource = normDbPath(sourceDbPath);
+  const normSettings = normDbPath(settingsPath ?? getSettingsPath());
   const existing = storePool.get(indexKey);
   if (existing) {
     if (existing.normSource !== normSource) {
@@ -41,11 +46,16 @@ function getSharedStore(pluginOptions?: Record<string, unknown>): HistoryFtsStor
         `Conflicting sourceDbPath for shared indexDbPath "${indexDbPath}": already bound to "${existing.store.sourceDbPath}", refused "${sourceDbPath}".`,
       );
     }
+    if (existing.normSettings !== normSettings) {
+      throw new Error(
+        `Conflicting settingsPath for shared indexDbPath "${indexDbPath}": already bound to "${existing.store.settingsPath ?? getSettingsPath()}", refused "${settingsPath ?? getSettingsPath()}".`,
+      );
+    }
     return existing.store;
   }
 
   const store = new HistoryFtsStore({ sourceDbPath, indexDbPath, settingsPath, pluginOptions });
-  storePool.set(indexKey, { store, normSource });
+  storePool.set(indexKey, { store, normSource, normSettings });
   return store;
 }
 
@@ -115,12 +125,7 @@ export default Plugin.define({
     ): { scope: SearchScope; projectIds: string[] | null; sessionId?: string } => {
       const settings = store.getSettings();
       const projectList = inGit ? [locationProjectId] : [locationProjectId, "global"];
-      const configuredDefault: SearchScope =
-        settings.defaultScope === "session"
-          ? "session"
-          : settings.defaultScope === "project" || !settings.searchAllProjectsByDefault
-            ? "project"
-            : "all";
+      const configuredDefault = effectiveDefaultScope(settings);
       const optMax = pluginOptions.toolMaxScope;
       const agentCeiling: SearchScope =
         optMax === "session" || optMax === "project" || optMax === "all"
@@ -196,7 +201,7 @@ export default Plugin.define({
       },
       stats: async (_input, call) => {
         try {
-          return store.getStats() as never;
+          return (await store.getStatsAsync()) as never;
         } catch (err) {
           return call.error("failed", errMsg(err), { message: errMsg(err) });
         }
@@ -423,7 +428,7 @@ export default Plugin.define({
                 ].join("\n"),
               };
             }
-            return { content: formatStatsText(store.getStats()) };
+            return { content: formatStatsText(await store.getStatsAsync()) };
           } catch (err) {
             return { content: `Error: ${errMsg(err)}` };
           }

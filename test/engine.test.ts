@@ -821,7 +821,7 @@ describe("HistoryFtsStore & searchHistory", () => {
     expect(JSON.parse(fs.readFileSync(cfgFile, "utf8")).plugins).toEqual(["keep"]);
   });
 
-  test("v1.0.5 P1/P2: staging/source errors never quarantine healthy index, recovered handle closes cleanly, and dual JSON+JSONC preserves options", async () => {
+  test("v1.0.5 P1/P2: bad staging files and simulated source-read corruption never quarantine a healthy index, recovered handle closes cleanly, and dual JSON+JSONC preserves options", async () => {
     const { publishStagingViaWal } = await import("../src/core/staging.ts");
 
     store.updateSettings({ autoSync: false });
@@ -832,6 +832,27 @@ describe("HistoryFtsStore & searchHistory", () => {
     const badStaging = path.join(tmpDir, "bad-staging.db");
     fs.writeFileSync(badStaging, "not a sqlite database at all".repeat(50));
     expect(() => publishStagingViaWal(badStaging, indexDbPath)).toThrow();
+    expect(fs.readdirSync(tmpDir).filter((n) => n.includes(".corrupt-")).length).toBe(0);
+    expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(1);
+
+    // 1b. A SQLITE_CORRUPT error raised while reading the source (simulated) never quarantines the healthy live index
+    const realSyncUnlocked = (
+      store as unknown as { syncIncrementalUnlocked: (...a: unknown[]) => unknown }
+    ).syncIncrementalUnlocked;
+    (
+      store as unknown as { syncIncrementalUnlocked: (...a: unknown[]) => unknown }
+    ).syncIncrementalUnlocked = () => {
+      const err = new Error("database disk image is malformed") as Error & { code?: string };
+      err.code = "SQLITE_CORRUPT";
+      throw err;
+    };
+    try {
+      expect(() => store.syncIncremental()).toThrow(/malformed/i);
+    } finally {
+      (
+        store as unknown as { syncIncrementalUnlocked: (...a: unknown[]) => unknown }
+      ).syncIncrementalUnlocked = realSyncUnlocked;
+    }
     expect(fs.readdirSync(tmpDir).filter((n) => n.includes(".corrupt-")).length).toBe(0);
     expect(searchHistory(store, { query: "coupon435" }).hits.length).toBe(1);
 
@@ -891,5 +912,332 @@ describe("HistoryFtsStore & searchHistory", () => {
     expect(afterJsonc.plugins).toEqual([
       { package: "opencode-history-fts@1.0.5", options: { defaultLimit: 47, includeTools: false } },
     ]);
+  });
+
+  test("settings: cache follows external replacements, ignores transient read errors, and keys on option values", async () => {
+    const { clearSettingsCache, loadSettings, saveSettings } = await import("../src/core/settings.ts");
+    clearSettingsCache();
+    saveSettings({ defaultLimit: 33 }, undefined, settingsPath);
+
+    // Repeated loads of an unchanged file are served from cache (no extra reads).
+    const origRead = fs.readFileSync;
+    let reads = 0;
+    fs.readFileSync = ((p: fs.PathOrFileDescriptor, o?: unknown) => {
+      if (typeof p === "string" && path.resolve(p) === path.resolve(settingsPath)) reads++;
+      return (origRead as (...a: unknown[]) => unknown)(p, o);
+    }) as typeof fs.readFileSync;
+    try {
+      expect(loadSettings(undefined, settingsPath).defaultLimit).toBe(33);
+      const afterFirst = reads;
+      expect(loadSettings(undefined, settingsPath).defaultLimit).toBe(33);
+      expect(reads).toBe(afterFirst);
+    } finally {
+      fs.readFileSync = origRead;
+    }
+
+    // A genuine external atomic replacement (different process-style write) is picked up.
+    fs.writeFileSync(`${settingsPath}.ext`, JSON.stringify({ defaultLimit: 65 }));
+    fs.renameSync(`${settingsPath}.ext`, settingsPath);
+    expect(loadSettings(undefined, settingsPath).defaultLimit).toBe(65);
+
+    // A transient read error is retried and never cached as defaults.
+    clearSettingsCache();
+    let failedOnce = false;
+    fs.readFileSync = ((p: fs.PathOrFileDescriptor, o?: unknown) => {
+      if (!failedOnce && typeof p === "string" && path.resolve(p) === path.resolve(settingsPath)) {
+        failedOnce = true;
+        throw Object.assign(new Error("simulated busy read"), { code: "EBUSY" });
+      }
+      return (origRead as (...a: unknown[]) => unknown)(p, o);
+    }) as typeof fs.readFileSync;
+    try {
+      expect(loadSettings(undefined, settingsPath).defaultLimit).toBe(65);
+    } finally {
+      fs.readFileSync = origRead;
+    }
+    expect(failedOnce).toBe(true);
+
+    // Options object mutated in place is not served from a stale identity-keyed cache.
+    const opts: Record<string, unknown> = { defaultLimit: 39 };
+    const isolated = path.join(tmpDir, "isolated-settings.json");
+    const first = loadSettings(opts, isolated);
+    first.defaultLimit = 8;
+    expect(loadSettings(opts, isolated).defaultLimit).toBe(39);
+    opts.defaultLimit = 64;
+    expect(loadSettings(opts, isolated).defaultLimit).toBe(64);
+  });
+
+  test("settings: a save racing with another writer never resurrects stale values", async () => {
+    const { clearSettingsCache, loadSettings, saveSettings } = await import("../src/core/settings.ts");
+    clearSettingsCache();
+    fs.writeFileSync(settingsPath, JSON.stringify({ defaultLimit: 43 }));
+
+    // Another process replaces the file right after our own atomic rename.
+    const origRename = fs.renameSync;
+    let raced = false;
+    fs.renameSync = ((a: fs.PathLike, b: fs.PathLike) => {
+      origRename(a, b);
+      if (!raced && path.resolve(String(b)) === path.resolve(settingsPath)) {
+        raced = true;
+        fs.writeFileSync(`${settingsPath}.other`, JSON.stringify({ defaultLimit: 78 }));
+        origRename(`${settingsPath}.other`, settingsPath);
+      }
+    }) as typeof fs.renameSync;
+    try {
+      saveSettings({ defaultLimit: 39 }, undefined, settingsPath);
+    } finally {
+      fs.renameSync = origRename;
+    }
+    expect(raced).toBe(true);
+    expect([loadSettings(undefined, settingsPath).defaultLimit, loadSettings(undefined, settingsPath).defaultLimit]).toEqual([78, 78]);
+    const saved = saveSettings({ snippetChars: 123 }, undefined, settingsPath).settings;
+    expect(saved.defaultLimit).toBe(78);
+    expect(JSON.parse(fs.readFileSync(settingsPath, "utf8")).defaultLimit).toBe(78);
+
+    // An unreadable or invalid settings file is never overwritten with defaults.
+    fs.writeFileSync(settingsPath, "{ not json");
+    expect(() => saveSettings({ snippetChars: 200 }, undefined, settingsPath)).toThrow(/not a valid JSON/);
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe("{ not json");
+    expect(fs.existsSync(`${settingsPath}.lock`)).toBe(false);
+  });
+
+  test("server: one effective default scope helper and storePool rejects a conflicting settingsPath", async () => {
+    const { effectiveDefaultScope } = await import("../src/core/settings.ts");
+    const { closeAllSharedStores, default: serverPlugin } = await import("../src/server/index.ts");
+    expect(effectiveDefaultScope({ defaultScope: "all", searchAllProjectsByDefault: true })).toBe("all");
+    expect(effectiveDefaultScope({ defaultScope: "all", searchAllProjectsByDefault: false })).toBe("project");
+    expect(effectiveDefaultScope({ defaultScope: "project", searchAllProjectsByDefault: true })).toBe("project");
+    expect(effectiveDefaultScope({ defaultScope: "session", searchAllProjectsByDefault: false })).toBe("session");
+
+    try {
+      await serverPlugin.setup({
+        location: { directory: tmpDir, project: { id: "proj_a" } },
+        options: { sourceDbPath, indexDbPath, settingsPath },
+        rpc: { register: () => {} },
+        tool: { transform: () => {} },
+      } as never);
+      await expect(
+        serverPlugin.setup({
+          location: { directory: tmpDir, project: { id: "proj_a" } },
+          options: { sourceDbPath, indexDbPath, settingsPath: path.join(tmpDir, "other-settings.json") },
+          rpc: { register: () => {} },
+          tool: { transform: () => {} },
+        } as never),
+      ).rejects.toThrow(/Conflicting settingsPath/i);
+    } finally {
+      closeAllSharedStores();
+    }
+  });
+
+  test("publication: inconsistent or foreign staging files are rejected in both direct-rename and WAL paths", async () => {
+    store.updateSettings({ autoSync: false });
+    store.rebuild();
+    store.close();
+    srcDb.run("UPDATE session_message SET data = ? WHERE id = 'msg_u1'", [
+      JSON.stringify({ text: "FreshStageMarker42" }),
+    ]);
+
+    const faults: Array<[string, (db: Database) => void, RegExp]> = [
+      ["empty-fts", (db) => db.exec("INSERT INTO docs_fts(docs_fts) VALUES('delete-all')"), /full-text index covers/],
+      ["missing-row", (db) => db.exec("DELETE FROM docs WHERE message_id = 'msg_u1'"), /documents, but the build reported/],
+      ["wrong-version", (db) => db.exec("UPDATE meta SET value = '999' WHERE key = 'schema_version'"), /schema_version 999/],
+      ["bad-header", () => {}, /invalid SQLite header/],
+    ];
+    for (const held of [false, true]) {
+      for (const [name, mutate, expectedError] of faults) {
+        const peer = held ? new Database(indexDbPath, { readonly: true }) : null;
+        const s = store as unknown as { tryAtomicRename: (p: string) => boolean };
+        const real = s.tryAtomicRename.bind(store);
+        s.tryAtomicRename = (p: string) => {
+          if (name === "bad-header") {
+            fs.writeFileSync(p, "corrupt stage payload ".repeat(64));
+          } else {
+            const db = new Database(p);
+            try {
+              mutate(db);
+            } finally {
+              db.close();
+            }
+          }
+          return real(p);
+        };
+        try {
+          await expect(store.rebuildAsync()).rejects.toThrow(expectedError);
+        } finally {
+          s.tryAtomicRename = real;
+          peer?.close();
+        }
+        expect(fs.existsSync(`${indexDbPath}.lock`)).toBe(false);
+        expect(searchHistory(store, { query: "CreditScoreIQ" }).hits.length).toBe(1);
+        expect(searchHistory(store, { query: "FreshStageMarker42" }).hits.length).toBe(0);
+      }
+    }
+    // Control: an untouched stage is published.
+    await store.rebuildAsync();
+    expect(searchHistory(store, { query: "FreshStageMarker42" }).hits.length).toBe(1);
+  });
+
+  test("quarantine: SQLITE_CANTOPEN is not corruption and a failed move keeps the original bytes", async () => {
+    const { isCorruptSqliteError, quarantineCorruptDbFiles } = await import("../src/core/staging.ts");
+    expect(isCorruptSqliteError(Object.assign(new Error("unable to open"), { code: "SQLITE_CANTOPEN" }))).toBe(false);
+    expect(isCorruptSqliteError(Object.assign(new Error("malformed"), { code: "SQLITE_CORRUPT" }))).toBe(true);
+
+    const badFile = path.join(tmpDir, "keep-bad.db");
+    const badBytes = Buffer.from("ORIGINAL BAD INDEX BYTES 1234567890".repeat(20));
+    fs.writeFileSync(badFile, badBytes);
+    const origRename = fs.renameSync;
+    fs.renameSync = ((a: fs.PathLike, b: fs.PathLike) => {
+      if (String(a) === badFile && String(b).includes(".corrupt-")) {
+        throw Object.assign(new Error("simulated move error"), { code: "EIO" });
+      }
+      return origRename(a, b);
+    }) as typeof fs.renameSync;
+    try {
+      expect(() => quarantineCorruptDbFiles(badFile)).toThrow(/Failed to quarantine/i);
+    } finally {
+      fs.renameSync = origRename;
+    }
+    expect(fs.readFileSync(badFile).equals(badBytes)).toBe(true);
+  });
+
+  test("recovery: corrupt index is rebuilt off-thread; a busy build lock yields an explicit error that persists across restarts until recovered", async () => {
+    const { searchHistoryAsync } = await import("../src/core/search.ts");
+    store.updateSettings({ autoSync: false });
+    store.rebuild();
+    store.close();
+
+    // Normal async recovery for stats and search.
+    fs.writeFileSync(indexDbPath, "corrupt for statsAsync ".repeat(30));
+    expect((await store.getStatsAsync()).totalDocs).toBeGreaterThanOrEqual(4);
+    store.close();
+    fs.writeFileSync(indexDbPath, "corrupt for searchAsync ".repeat(30));
+    expect((await searchHistoryAsync(store, { query: "coupon435" })).totalMatched).toBe(1);
+
+    // Another owner holds the build lock: stats and search report an explicit error, never an empty success.
+    store.close();
+    fs.writeFileSync(indexDbPath, "corrupt while busy ".repeat(30));
+    const holder = new HistoryFtsStore({ sourceDbPath, indexDbPath, settingsPath });
+    expect(holder.tryAcquireExternalLock()).toBe(true);
+    try {
+      await expect(store.getStatsAsync()).rejects.toThrow(/rebuilt by another process/);
+      await expect(searchHistoryAsync(store, { query: "coupon435" })).rejects.toThrow(/rebuilt by another process/);
+    } finally {
+      holder.releaseExternalLock();
+      holder.close();
+    }
+    // A brand-new process (no in-memory state) still recognizes the never-built index and recovers it.
+    store.close();
+    const restarted = new HistoryFtsStore({ sourceDbPath, indexDbPath, settingsPath });
+    try {
+      expect((await searchHistoryAsync(restarted, { query: "coupon435" })).totalMatched).toBe(1);
+    } finally {
+      restarted.close();
+    }
+
+    // A Worker launch failure is propagated to every concurrent waiter.
+    store.close();
+    fs.writeFileSync(indexDbPath, "corrupt with worker failure ".repeat(30));
+    const RealWorker = globalThis.Worker;
+    globalThis.Worker = class {
+      constructor() {
+        throw new Error("simulated worker launch failure");
+      }
+    } as unknown as typeof Worker;
+    let results: Array<PromiseSettledResult<unknown>>;
+    try {
+      results = await Promise.allSettled([store.getStatsAsync(), searchHistoryAsync(store, { query: "coupon435" })]);
+    } finally {
+      globalThis.Worker = RealWorker;
+    }
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect((await searchHistoryAsync(store, { query: "coupon435" })).totalMatched).toBe(1);
+  });
+
+  test("rebuild: V1 and V2 rows with zero or negative rowids are indexed, including multi-batch V1 tables", () => {
+    // V2: messages with non-positive rowids.
+    srcDb.run(
+      "INSERT INTO session_message(rowid, id, session_id, type, seq, time_created, time_updated, data) VALUES (-5, 'msg_neg', 'ses_v26', 'user', 50, 1, 1, ?)",
+      [JSON.stringify({ text: "NegativeRowidV2Marker" })],
+    );
+    srcDb.run(
+      "INSERT INTO session_message(rowid, id, session_id, type, seq, time_created, time_updated, data) VALUES (0, 'msg_zero', 'ses_v26', 'user', 51, 1, 1, ?)",
+      [JSON.stringify({ text: "ZeroRowidV2Marker" })],
+    );
+    store.rebuild();
+    expect(searchHistory(store, { query: "NegativeRowidV2Marker" }).hits.length).toBe(1);
+    expect(searchHistory(store, { query: "ZeroRowidV2Marker" }).hits.length).toBe(1);
+
+    // V1: non-positive rowids plus more than one 2000-row batch.
+    const v1Src = path.join(tmpDir, "v1-legacy.db");
+    const v1Idx = path.join(tmpDir, "v1-index.db");
+    const v1Db = new Database(v1Src);
+    v1Db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      INSERT INTO session VALUES ('v1_s1', 'p_v1', 'Legacy V1', 'D:\\v1', 1000, 2000);
+      INSERT INTO message VALUES ('v1_m1', 'v1_s1', 1000, 2000, '{"role":"user"}');
+    `);
+    const insPart = v1Db.prepare("INSERT INTO part(rowid, id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, 'v1_m1', 'v1_s1', ?, ?, ?)");
+    v1Db.transaction(() => {
+      insPart.run(-1, "p_neg", 1, 1, JSON.stringify({ type: "text", text: "V1NegativeRowidMarker" }));
+      insPart.run(0, "p_zero", 1, 1, JSON.stringify({ type: "text", text: "V1ZeroRowidMarker" }));
+      for (let i = 1; i <= 2050; i++) {
+        insPart.run(i, `p_${i}`, 1000 + i, 1000 + i, JSON.stringify({ type: "text", text: i === 2040 ? "V1BatchTailToken888" : `row ${i}` }));
+      }
+    })();
+    insPart.finalize();
+    v1Db.close();
+
+    const v1Store = new HistoryFtsStore({ sourceDbPath: v1Src, indexDbPath: v1Idx, settingsPath });
+    try {
+      const v1Res = v1Store.rebuild();
+      expect(v1Res.totalDocs).toBe(2053);
+      for (const q of ["V1NegativeRowidMarker", "V1ZeroRowidMarker", "V1BatchTailToken888"]) {
+        expect(searchHistory(v1Store, { query: q }).hits.length).toBe(1);
+      }
+    } finally {
+      v1Store.close();
+    }
+  });
+
+  test("cleanup: index open and purge only touch names produced by the generators", async () => {
+    const { isManagedCorruptFileName, isManagedStagingFileName } = await import("../src/core/staging.ts");
+    const base = "history-fts.db";
+    for (const name of [
+      "history-fts.db.staging-1-2-notes.db",
+      "history-fts.db.staging-2026-12-manual.db",
+      "history-fts.db.staging-2026-12-31.db",
+      "history-fts.db.staging-notes.txt",
+    ]) {
+      expect(isManagedStagingFileName(base, name)).toBe(false);
+    }
+    expect(isManagedStagingFileName(base, "history-fts.db.staging-654321-1725500000000-123abc.db")).toBe(true);
+    expect(isManagedStagingFileName(base, "history-fts.db.staging-654321-1725500000000-123abc.db-wal")).toBe(true);
+    for (const name of [
+      "history-fts.db.corrupt-1",
+      "history-fts.db.corrupt-2026-12",
+      "history-fts.db.corrupt-20261226",
+      "history-fts.db.corrupt-report.md",
+    ]) {
+      expect(isManagedCorruptFileName(base, name)).toBe(false);
+    }
+    expect(isManagedCorruptFileName(base, "history-fts.db.corrupt-1725500000000-654321")).toBe(true);
+    expect(isManagedCorruptFileName(base, "history-fts.db.corrupt-1725500000000-654321-wal")).toBe(true);
+
+    // Opening the index removes only an abandoned generated staging file.
+    const manual = `${indexDbPath}.staging-1-2-notes.db`;
+    const generated = `${indexDbPath}.staging-999999999-1725500000000-abc123.db`;
+    fs.writeFileSync(manual, "user notes");
+    fs.writeFileSync(generated, "abandoned stage");
+    store.close();
+    const fresh = new HistoryFtsStore({ sourceDbPath, indexDbPath, settingsPath });
+    try {
+      fresh.openIndexDb();
+    } finally {
+      fresh.close();
+    }
+    expect(fs.existsSync(manual)).toBe(true);
+    expect(fs.existsSync(generated)).toBe(false);
   });
 });

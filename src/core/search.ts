@@ -622,10 +622,11 @@ function executeQueryOnIndex(
   store: HistoryFtsStore,
   params: SearchParams,
   syncMs: number,
+  preopenedDb?: ReturnType<HistoryFtsStore["openIndexDb"]>,
 ): SearchResponse {
   const t0 = performance.now();
   const settings = store.getSettings();
-  const db = store.openIndexDb();
+  const db = preopenedDb ?? store.openIndexDb();
   const limit = Math.max(1, Math.min(200, params.limit ?? settings.defaultLimit));
   const snippetChars = settings.snippetChars;
   const indexedDocs = (db.query("SELECT COUNT(*) AS c FROM docs").get() as { c: number }).c;
@@ -786,6 +787,8 @@ export function searchHistory(
   if (settings.autoSync) {
     const sync = store.syncIncremental();
     syncMs = sync.elapsedMs;
+  } else {
+    store.ensureIndexReady();
   }
   return executeQueryOnIndex(store, params, syncMs);
 }
@@ -799,8 +802,11 @@ export async function searchHistoryAsync(
   if (settings.autoSync) {
     const sync = await store.syncIncrementalAsync();
     syncMs = sync.elapsedMs;
+  } else {
+    await store.ensureIndexReadyAsync();
   }
-  return executeQueryOnIndex(store, params, syncMs);
+  const db = store.openIndexDb({ allowSyncRebuild: false });
+  return executeQueryOnIndex(store, params, syncMs, db);
 }
 
 function rowToHit(

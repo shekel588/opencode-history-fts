@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui";
 import { formatBytes, formatHitTag, formatTimestamp } from "../core/format.ts";
-import { loadSettings } from "../core/settings.ts";
+import { effectiveDefaultScope, loadSettings } from "../core/settings.ts";
 import type {
   HistoryFtsSettings,
   IndexStats,
@@ -85,6 +85,9 @@ export default Plugin.define({
     async function getSettingsSafe(): Promise<HistoryFtsSettings | null> {
       try {
         const res = (await rpc().getSettings({}, at())) as { settings: HistoryFtsSettings };
+        if (typeof res.settings?.replaceNativeShortcut === "boolean") {
+          cachedReplaceShortcut = res.settings.replaceNativeShortcut;
+        }
         return res.settings;
       } catch (err) {
         await context.ui.dialog.alert({
@@ -100,7 +103,7 @@ export default Plugin.define({
       if (!settings) return;
 
       const curSid = activeSessionId();
-      const scope: SearchScope = overrideScope ?? settings.defaultScope ?? "all";
+      const scope: SearchScope = overrideScope ?? effectiveDefaultScope(settings);
       let query = initialQuery.trim();
 
       if (!query) {
@@ -261,6 +264,9 @@ export default Plugin.define({
       }
 
       const s = stats.settings;
+      if (typeof s?.replaceNativeShortcut === "boolean") {
+        cachedReplaceShortcut = s.replaceNativeShortcut;
+      }
       const onOff = (b: boolean) => (b ? "ON" : "OFF");
       const partsSummary = Object.entries(stats.byPartType)
         .sort((a, b) => b[1] - a[1])
@@ -285,7 +291,7 @@ export default Plugin.define({
         title: `History Search Settings · ${stats.totalDocs.toLocaleString()} docs (${formatBytes(stats.indexDbBytes)})`,
         options: [
           {
-            title: `Default search scope: [${scopeTitle(s.defaultScope ?? "all")}]`,
+            title: `Default search scope: [${scopeTitle(effectiveDefaultScope(s))}]`,
             value: "cycle-scope",
             description: "Cycle between All Sessions / Current Project / Current Session.",
             category: "Search Defaults",
@@ -377,7 +383,7 @@ export default Plugin.define({
 
       const patch: Partial<HistoryFtsSettings> = {};
       if (choice === "cycle-scope") {
-        const next = cycle(SCOPES, s.defaultScope ?? "all");
+        const next = cycle(SCOPES, effectiveDefaultScope(s));
         patch.defaultScope = next;
         patch.searchAllProjectsByDefault = next === "all";
       } else if (choice === "toggle-shortcut") {

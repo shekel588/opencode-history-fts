@@ -18,7 +18,8 @@
   "type": "module",
   "sideEffects": false,
   "engines": {
-    "opencode": ">=2.0.0"
+    "opencode": ">=2.0.0",
+    "bun": ">=1.0.0"
   },
   "main": "./src/server/index.ts",
   "bin": {
